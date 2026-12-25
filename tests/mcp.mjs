@@ -36,6 +36,7 @@ const pages = {
     <input type=search aria-label=Find><p>${'long words '.repeat(100)}the end of it</p>`,
   '/blank': `<script>setTimeout(()=>location='/filled',700)</script>`,
   '/filled': '<title>Filled</title><h1>Here at last</h1>',
+  '/list': '<title>List</title>' + ['First', 'Second'].map(name => `<h3>${name}</h3><p>Status<p>Open<p>Number<p>Opened by ${name}`).join(''),
   '/hangs': '<title>Hangs</title><h1>Ready to read</h1><img src=/never>',
   '/link': '<title>Link</title><a href=/slow>Next</a>',
   '/covered': () => `<title>Covered</title><script>document.write('<iframe src="'+location.search.slice(1)+'leaf" style="position:absolute;left:0;top:0"></iframe>')</script>
@@ -178,6 +179,10 @@ await refuses('snapshot', { part: 'two' }, /number/);
 // A search finds lines anywhere on a long page, with the lines around them.
 assert.equal(await works('snapshot', { find: 'line 1234 OF' }), `# Long\n${home}long\n…\n` + [1232, 1233, 1234, 1235, 1236].map(i => `Line ${i} of the report`).join('\n') + '\n…');
 assert.match(await works('snapshot', { find: 'no such words' }), /^Nothing on the page contains "no such words"/);
+
+// Each match comes with the heading it's under, so it isn't mistaken for part of the next one.
+await works('open', { url: home + 'list' });
+assert.equal(await works('snapshot', { find: 'opened by first' }), `# List\n${home}list\n### First\n…\nOpen\nNumber\nOpened by First\n### Second\nStatus\n…`);
 
 const real = await works('open', { url: home + 'real' });
 for (const line of ['link upvote', 'link Logo', 'link Star', 'link /some/page', 'clickable Pick me', 'link Inner link', 'checkbox Agree', 'clickable Forward', 'button Slotted']) assert.match(real, new RegExp(`\\ne\\d+ ${line}\\n`));

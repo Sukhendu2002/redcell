@@ -59,17 +59,20 @@ priv fn Page.arrive(mut p: Page) -> str
     }
 }
 
-/// Keeps the title, the address, and the lines near each one that contains `what`.
+/// Keeps the title, the address, and the heading and lines near each one that contains `what`.
 priv fn lines_with(text: str, what: str) -> str {
     let want = std.text.ascii_upper_str(what)
     let lines = text.lines()
     let near: Vec<bool> = []
     for _ in lines { near.push(false) }
     let found = false
+    let heading: u64 = 0
     let i: u64 = 0
     while i < lines.len() {
+        if lines[i].starts_with("#") { heading = i }
         if std.text.ascii_upper_str(lines[i]).contains(want) {
             found = true
+            near[heading] = true
             let j = if i < 2 { 0 } else { i - 2 }
             while j < lines.len() && j <= i + 2 { near[j] = true; j += 1 }
         }
