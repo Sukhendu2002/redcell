@@ -71,10 +71,17 @@ Chrome won't start with its sandbox on when it runs as root, which is common in 
 | Tool | What it does |
 |---|---|
 | `open` | Opens a URL and returns a snapshot |
+| `back` | Goes back one page and returns a snapshot |
 | `snapshot` | Returns the page as short text |
 | `click` | Clicks an element |
 | `fill` | Replaces the text in a field |
+| `type` | Types into a field one key at a time |
+| `select` | Picks an option in a dropdown |
+| `wait` | Waits for an element to appear or go away |
+| `screenshot` | Returns a PNG of the visible page |
 | `evaluate` | Runs JavaScript and returns JSON |
+
+Each action also tells the agent what changed: the new page's title and address, a dialog that was dismissed, or a new tab. It doesn't send a new snapshot unless asked, which saves tokens.
 
 ### From Node.js
 
@@ -92,7 +99,7 @@ await page.close();
 | Target | Example |
 |---|---|
 | CSS selector | `#email` |
-| Snapshot ref | `@e3` |
+| Snapshot ref | `e3` or `@e3` |
 | Role and name | `role:button:Save` |
 | Label | `label:Email` |
 | Placeholder | `placeholder:Search` |
@@ -102,6 +109,7 @@ await page.close();
 
 - A page only handles events while a command is running, so a dialog or network rule can wait until the next command.
 - Clicks and `evaluate` are the only actions that work in cross-site iframes. Same-site iframes and shadow DOM can't be targeted yet.
+- An agent can't switch tabs or press single keys such as Enter yet.
 - There are no contexts, cookies, downloads, uploads or tracing yet.
 - Pages can detect the helper script (`window.__rc`).
 - On macOS, Chrome takes about 300 ms to report a crashed tab.

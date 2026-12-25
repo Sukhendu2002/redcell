@@ -9,6 +9,7 @@ pub enum Error {
     Protocol { method: str, reply: str },
     Script { why: str },
     BadReply { what: str },
+    Usage { why: str },
 }
 
 impl std.Show for Error {
@@ -20,6 +21,7 @@ impl std.Show for Error {
             Error.Protocol { method, reply } => { s.push(method); s.push(" failed: "); s.push(reply) },
             Error.Script { why } => { s.push("page script threw: "); s.push(why) },
             Error.BadReply { what } => { s.push("unexpected reply to "); s.push(what) },
+            Error.Usage { why } => s.push(why),
         }
     }
 }
@@ -69,6 +71,11 @@ pub struct Page {
     priv children: Vec<Child>
     /// Messages of the dialogs that were dismissed automatically.
     pub dialogs: Vec<str>
+    /// Whether the page is loading, and whether its address changed since the last `news`.
+    priv loading: bool
+    priv moved: bool
+    /// Addresses the page opened in new tabs.
+    priv opened: Vec<str>
 }
 
 /// Encodes `s` as a JSON string, which is also a valid JavaScript string.
@@ -186,7 +193,7 @@ pub fn Page.open(url: str, timeout_ms: u64) -> Page
     let ws = dial(url)?
     let p = Page {
         ws, target: "", session: "", next_id: 0, loaded: false, crashed: false, timeout_ms,
-        routes: [], children: [], dialogs: [],
+        routes: [], children: [], dialogs: [], loading: false, moved: false, opened: [],
     }
     let ready: Result<(), Error> = try { Result.Ok(p.attach()?) } catch { e => Result.Err(e) }
     match move ready {
@@ -199,7 +206,7 @@ pub fn Page.open(url: str, timeout_ms: u64) -> Page
 }
 
 priv fn Page.drop_connection(move p: Page) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
-    let Page { ws, target: _, session: _, next_id: _, loaded: _, crashed: _, timeout_ms: _, routes: _, children: _, dialogs: _ } = move p
+    let Page { ws, target: _, session: _, next_id: _, loaded: _, crashed: _, timeout_ms: _, routes: _, children: _, dialogs: _, loading: _, moved: _, opened: _ } = move p
     ws.abort()
 }
 
@@ -307,6 +314,16 @@ priv fn Page.on_event(mut p: Page, method: str, session: str, msg: str)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
     if method == "Page.loadEventFired" {
         if session == p.session { p.loaded = true }
+    } else if method == "Page.frameStartedLoading" {
+        if param(msg, "frameId", "") == p.target { p.loading = true }
+    } else if method == "Page.frameStoppedLoading" {
+        if param(msg, "frameId", "") == p.target { p.loading = false }
+    } else if method == "Page.navigatedWithinDocument" {
+        if param(msg, "frameId", "") == p.target { p.moved = true }
+    } else if method == "Page.frameNavigated" {
+        if param(msg, "frame", "id") == p.target { p.moved = true }
+    } else if method == "Page.windowOpen" {
+        p.opened.push(param(msg, "url", ""))
     } else if method == "Page.javascriptDialogOpening" {
         p.dialogs.push(param(msg, "message", ""))
         let _ = p.send_to(session, "Page.handleJavaScriptDialog", "{\"accept\":false}")?
@@ -423,6 +440,33 @@ pub fn Page.goto(mut p: Page, url: str)
     if bad.len() > 0 { fail Error.Protocol { method: "Page.navigate", reply: bad } }
     let deadline = std.sys.Clock.now() + p.timeout_ms * 1_000_000
     while !p.loaded { let _ = p.pump(deadline, "waiting for the page to load")? }
+}
+
+/// Waits up to 5 seconds for a page that the last action started to load.
+pub fn Page.settle(mut p: Page)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    // Chrome announces a new page before it answers this. The answer is lost if the page goes away.
+    let _ = p.evaluate("1") catch { Error.Protocol { .. } => "", _ => ? }
+    let deadline = std.sys.Clock.now() + 5_000_000_000
+    while p.loading {
+        let _ = p.pump(deadline, "settle") catch { Error.Timeout { .. } => return, _ => ? }
+    }
+}
+
+/// What the page did since the last call, one sentence each: moved, showed a dialog or opened a tab.
+pub fn Page.news(mut p: Page) -> Vec<str>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let out: Vec<str> = []
+    if p.moved {
+        p.moved = false
+        out.push(json_text(p.evaluate("'Now at \"'+document.title+'\" '+location.href")?)?)
+    }
+    if p.loading { out.push("The page is still loading.") }
+    for d in p.dialogs { out.push("Dismissed a dialog: $d") }
+    for u in p.opened { out.push("The page opened $u in a new tab. Red Cell can't use other tabs yet, so open that address to see it.") }
+    p.dialogs.clear()
+    p.opened.clear()
+    out
 }
 
 /// Runs a JavaScript expression, awaits it if it is a promise, and returns its value as JSON.
@@ -565,11 +609,17 @@ pub fn Page.title(mut p: Page) -> str
     json_text(p.evaluate("document.title")?)?
 }
 
+/// Takes a PNG screenshot of the visible page, as Base64.
+pub fn Page.screenshot_base64(mut p: Page) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let reply = p.call("Page.captureScreenshot", "{\"format\":\"png\",\"optimizeForSpeed\":true}")?
+    result_str(reply, "data")?
+}
+
 /// Takes a PNG screenshot of the visible page.
 pub fn Page.screenshot(mut p: Page) -> Vec<u8>
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
-    let reply = p.call("Page.captureScreenshot", "{\"format\":\"png\",\"optimizeForSpeed\":true}")?
-    let b64 = result_str(reply, "data")?
+    let b64 = p.screenshot_base64()?
     std.enc.base64_decode_vec(b64, std.enc.Base64.Standard) catch { _ => fail Error.BadReply { what: "screenshot" } }
 }
 

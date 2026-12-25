@@ -1,22 +1,44 @@
 /// A small Model Context Protocol server over stdio.
 namespace redcell
 
+priv const GUIDE: str = "Open a page, then act on it with the refs its snapshot prints, such as e3. A target can also be a CSS selector, role:button:Save, label:Email, placeholder:Search or text:Total, and must match one element. Actions wait until the element is ready, and report any new page, dialog or tab. They don't return a snapshot, so take one when you need to see the page again. Refs stop working when the page changes."
+
 priv const TOOLS: str = r##"{"tools":[
 {"name":"open","description":"Open a URL. Returns a snapshot.","inputSchema":{"type":"object","properties":{"url":{"type":"string"}},"required":["url"]}},
+{"name":"back","description":"Go back one page. Returns a snapshot.","inputSchema":{"type":"object","properties":{}}},
 {"name":"snapshot","description":"Text view of the page. Controls carry refs such as e3.","inputSchema":{"type":"object","properties":{}}},
-{"name":"click","description":"Click a ref (@e3) or CSS selector.","inputSchema":{"type":"object","properties":{"target":{"type":"string"}},"required":["target"]}},
+{"name":"click","description":"Click an element.","inputSchema":{"type":"object","properties":{"target":{"type":"string","description":"A ref such as e3, a CSS selector, role:button:Save, label:Email, placeholder:Search or text:Total"}},"required":["target"]}},
 {"name":"fill","description":"Replace the text in a field.","inputSchema":{"type":"object","properties":{"target":{"type":"string"},"text":{"type":"string"}},"required":["target","text"]}},
+{"name":"type","description":"Like fill, but one key at a time. Slower, for fields that react to each key.","inputSchema":{"type":"object","properties":{"target":{"type":"string"},"text":{"type":"string"}},"required":["target","text"]}},
+{"name":"select","description":"Pick an option in a dropdown by its label or value.","inputSchema":{"type":"object","properties":{"target":{"type":"string"},"option":{"type":"string"}},"required":["target","option"]}},
+{"name":"wait","description":"Wait until an element is visible, or hidden if gone is true.","inputSchema":{"type":"object","properties":{"target":{"type":"string"},"gone":{"type":"boolean"}},"required":["target"]}},
+{"name":"screenshot","description":"PNG of the visible page. Use snapshot unless you need to see the layout.","inputSchema":{"type":"object","properties":{}}},
 {"name":"evaluate","description":"Run JavaScript and return JSON.","inputSchema":{"type":"object","properties":{"expression":{"type":"string"}},"required":["expression"]}}
 ]}"##
 
+priv fn text_item(s: str) -> str { "{\"type\":\"text\",\"text\":${quote(s)}}" }
+
+priv fn arg(args: std.json.Cursor, tool: str, key: str) -> str fails { Error } {
+    if (args.opt_str(key) ?? .None) is .Some(v) { return v.clone() }
+    fail Error.Usage { why: "$tool needs \"$key\", as text" }
+}
+
+/// Runs one tool and returns its result as an MCP content item.
 priv fn mcp_tool(mut p: Page, name: str, args: std.json.Cursor) -> str
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
-    if name == "open" { p.goto(args.str_or("url", "") ?? "")?; return p.snapshot()? }
-    if name == "snapshot" { return p.snapshot()? }
-    if name == "click" { p.click(args.str_or("target", "") ?? "")?; return "ok" }
-    if name == "fill" { p.fill(args.str_or("target", "") ?? "", args.str_or("text", "") ?? "")?; return "ok" }
-    if name == "evaluate" { return p.evaluate(args.str_or("expression", "") ?? "")? }
-    fail Error.Script { why: "there is no tool called $name" }
+    if name == "open" { p.goto(arg(args, name, "url")?)?; p.settle()?; return text_item(p.snapshot()?) }
+    if name == "back" { p.go_back()?; p.settle()?; return text_item(p.snapshot()?) }
+    if name == "snapshot" { return text_item(p.snapshot()?) }
+    if name == "evaluate" { return text_item(p.evaluate(arg(args, name, "expression")?)?) }
+    if name == "screenshot" { return "{\"type\":\"image\",\"mimeType\":\"image/png\",\"data\":\"${p.screenshot_base64()?}\"}" }
+    if name == "fill" { p.fill(arg(args, name, "target")?, arg(args, name, "text")?)?; return text_item("ok") }
+    if name == "click" { p.click(arg(args, name, "target")?)? }
+    else if name == "type" { p.type_text(arg(args, name, "target")?, arg(args, name, "text")?)? }
+    else if name == "select" { p.select_option(arg(args, name, "target")?, arg(args, name, "option")?)? }
+    else if name == "wait" { p.wait_for(arg(args, name, "target")?, !(args.bool_or("gone", false) ?? false))? }
+    else { fail Error.Usage { why: "there is no tool called $name" } }
+    p.settle()?
+    text_item("ok")
 }
 
 /// Answers one JSON-RPC line, or returns "" for a notification.
@@ -29,7 +51,7 @@ priv fn mcp_answer(mut p: Page, line: str) -> str
         let head = "{\"jsonrpc\":\"2.0\",\"id\":$id,"
         if method == "initialize" {
             let v = c.field("params")?.str_or("protocolVersion", "2025-06-18")?
-            return "$head\"result\":{\"protocolVersion\":${quote(v)},\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"redcell\",\"version\":\"0.0.1\"}}}"
+            return "$head\"result\":{\"protocolVersion\":${quote(v)},\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"redcell\",\"version\":\"0.0.1\"},\"instructions\":${quote(GUIDE)}}}"
         }
         if method == "tools/list" { return "$head\"result\":${TOOLS.replace("\n", "")}}" }
         if method == "ping" { return "$head\"result\":{}}" }
@@ -38,9 +60,11 @@ priv fn mcp_answer(mut p: Page, line: str) -> str
         let name = params.str_or("name", "")?
         let args = params.get_field("arguments")? ?? params
         let r: Result<str, Error> = try { Result.Ok(mcp_tool(mut p, name, args)?) } catch { e => Result.Err(e) }
+        let more = ""
+        for n in p.news() ?? [] { more.push(",${text_item(n)}") }
         match move r {
-            .Ok(t) => "$head\"result\":{\"content\":[{\"type\":\"text\",\"text\":${quote(t)}}]}}",
-            .Err(e) => "$head\"result\":{\"isError\":true,\"content\":[{\"type\":\"text\",\"text\":${quote("$e")}}]}}",
+            .Ok(item) => "$head\"result\":{\"content\":[$item$more]}}",
+            .Err(e) => "$head\"result\":{\"isError\":true,\"content\":[${text_item("$e")}$more]}}",
         }
     } catch {
         _ => "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32700,\"message\":\"bad request\"}}",

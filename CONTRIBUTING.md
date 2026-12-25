@@ -40,7 +40,7 @@ If you change speed, tabs or connections, run these before and after:
 |---|---|
 | Browser actions, such as click and fill | `src/cdp.blood` |
 | Finding elements, waiting and snapshots | `src/helper.js`, then run `python3 scripts/build-helper.py` |
-| MCP tools | `src/mcp.blood` |
+| MCP tools | `src/mcp.blood`, tested in `tests/mcp.mjs` |
 | Commands | `src/main.blood` |
 | Feature and speed checks | `src/lab/` |
 | The Node.js client | `node/client.mjs` |

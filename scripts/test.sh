@@ -42,6 +42,7 @@ serve 8124 localhost
 ./redcell features http://127.0.0.1:8123 localhost:8124 >"$out"
 cat "$out"
 [ "$(grep -c '^PASS' "$out")" -eq 8 ]
+node tests/mcp.mjs
 node tests/node.mjs
 node tests/react.mjs
 ./redcell bench 1 >/dev/null

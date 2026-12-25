@@ -7,7 +7,7 @@ const shown=e=>e.checkVisibility?e.checkVisibility({visibilityProperty:true}):e.
 const RSEL={button:'button,input[type=button],input[type=submit],input[type=reset],summary',link:'a[href]',textbox:'textarea,input:not([type]),input[type=text],input[type=email],input[type=search],input[type=url],input[type=tel],input[type=password]',checkbox:'input[type=checkbox]',radio:'input[type=radio]',combobox:'select',heading:'h1,h2,h3,h4,h5,h6'};
 const has=(a,b)=>(a||'').replace(/\s+/g,' ').toLowerCase().includes(b.toLowerCase());
 const find=t=>{const m=/^(role|text|label|placeholder):(.*)$/s.exec(t);
- if(t[0]==='@'){const e=refs[+t.slice(2)];if(!e||!e.isConnected)throw Error('stale ref '+t+': take a new snapshot');return[e]}
+ const ref=/^@?e(\d+)$/.exec(t);if(ref){const e=refs[ref[1]];if(!e||!e.isConnected)throw Error('stale ref '+t+': take a new snapshot');return[e]}
  if(!m)return document.querySelectorAll(t);
  const v=m[2];
  if(m[1]==='role'){const i=v.indexOf(':'),r=i<0?v:v.slice(0,i),n=i<0?'':v.slice(i+1);
@@ -60,7 +60,7 @@ const snap=()=>{const out=['# '+cut(document.title,100),location.href.slice(0,20
    out.push(s);continue}
   if(h){flush();out.push('#'.repeat(+h[1])+' '+cut(c.innerText,150));if(!c.querySelector('a,button'))continue}
   const block=!/^inline/.test(getComputedStyle(c).display);if(block)flush();walk(c);if(block)flush()}};
- if(document.body)walk(document.body);flush();return out.join('\n')};
+ if(document.body)walk(document.body);flush();if(out.length>1500)out.push('… cut short: the page has more');return out.join('\n')};
 const until=(ms,f,what)=>new Promise((ok,no)=>{const end=performance.now()+ms;const t=()=>{try{const v=f();if(v!==undefined)return ok(v);if(performance.now()>end)return no(Error('timeout waiting for '+what()));next(t)}catch(x){no(x)}};t()});
 const one=t=>{const a=find(t);if(a.length>1)throw Error('strict mode: '+a.length+' elements match '+t);return a[0]};
 const select=(t,v,ms)=>until(ms,()=>{const e=one(t);if(!e||!shown(e)||e.matches(':disabled'))return;const o=[...e.options].find(o=>o.value===v||o.text===v);if(!o)return;o.selected=true;e.dispatchEvent(new Event('input',{bubbles:true}));e.dispatchEvent(new Event('change',{bubbles:true}));return 1},()=>'option '+v+' in '+t);
