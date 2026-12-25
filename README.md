@@ -134,7 +134,7 @@ docs/           How it works
 
 ## Contributing
 
-Bug reports, fixes and ideas are welcome. Start with [CONTRIBUTING.md](CONTRIBUTING.md). To report a security problem, see [SECURITY.md](SECURITY.md).
+Bug reports, fixes and ideas are welcome. Start with [CONTRIBUTING.md](CONTRIBUTING.md). [ROADMAP.md](ROADMAP.md) shows what's planned. To report a security problem, see [SECURITY.md](SECURITY.md).
 
 ## Licence
 
