@@ -112,7 +112,8 @@ await page.close();
 - Snapshot refs are the only targets that reach into iframes and shadow DOM. The other kinds search the main page.
 - An element inside an iframe that is scaled or rotated with CSS can't be clicked.
 - An agent can't switch tabs yet.
-- There are no contexts, cookies, downloads, uploads or tracing yet.
+- Downloads are blocked, and the agent is told when a page tries one.
+- There are no contexts, cookies, uploads or tracing yet.
 - Pages can detect the helper script (`window.__rc`).
 - On macOS, Chrome takes about 300 ms to report a crashed tab.
 - Windows, Intel Macs and Linux arm64 are untested.

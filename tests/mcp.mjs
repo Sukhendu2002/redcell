@@ -1,6 +1,7 @@
 // Checks every MCP tool, and what each one tells the agent.
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
+import { existsSync, readdirSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { createInterface } from 'node:readline';
 
@@ -109,11 +110,19 @@ assert.equal(await works('select', { target: 'label:Size', option: 'Large' }), `
 // The snapshot already shows the address, so it isn't repeated.
 assert.doesNotMatch(await works('open', { url: home + 'form' }), /Now at/);
 // Links that never open a page don't leave the agent waiting.
-for (const link of ['Empty reply', 'File', 'Script link']) {
+for (const link of ['Empty reply', 'Script link']) {
   const before = performance.now();
   assert.equal(await works('click', { target: 'text:' + link }), 'ok', link);
   assert.ok(performance.now() - before < 2000, `${link} is quick`);
 }
+// A download is blocked and reported, and no part of it is kept.
+let said = await works('click', { target: 'text:File' });
+for (let i = 0; i < 20 && said === 'ok'; i++) said = await works('wait', { target: 'text:File' });
+assert.equal(said, `ok\nBlocked a download: file.txt from ${home}file Red Cell can't download files yet.`);
+const chrome = execFileSync('ps', ['-Aww', '-o', 'ppid=,command='], { encoding: 'utf8', maxBuffer: 1e8 }).split('\n').find(line => line.trim().startsWith(redcell.pid + ' ') && line.includes('--user-data-dir='));
+const downloads = /--user-data-dir=(\S+)/.exec(chrome)[1] + '/downloads';
+await new Promise(done => setTimeout(done, 300));
+assert.deepEqual(existsSync(downloads) ? readdirSync(downloads) : [], [], 'nothing is downloaded');
 await works('click', { target: 'role:button:Rename', accept: true });
 assert.match(await works('snapshot'), /button Ada/);
 await works('fill', { target: 'label:Word', text: 'plum' });

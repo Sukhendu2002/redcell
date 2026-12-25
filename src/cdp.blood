@@ -89,8 +89,8 @@ pub struct Page {
     /// Whether the page is loading, and whether its address changed since the last `news`.
     priv loading: bool
     priv moved: bool
-    /// Addresses the page opened in new tabs.
-    priv opened: Vec<str>
+    /// New tabs and downloads since the last `news`, one sentence each.
+    priv notes: Vec<str>
 }
 
 /// Encodes `s` as a JSON string, which is also a valid JavaScript string.
@@ -191,7 +191,10 @@ priv fn was_reset(e: http.WsConnError) -> bool {
 pub fn Browser.launch(o: LaunchOptions) -> Browser
     needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Error } {
     let _ = (try std.sys.Fs.remove_tree(o.profile_dir)).ok()
-    std.sys.Fs.make_dir_all(o.profile_dir) catch { e => fail Error.Launch { why: "$e" } }
+    std.sys.Fs.make_dir_all("${o.profile_dir}/Default") catch { e => fail Error.Launch { why: "$e" } }
+    // 3 blocks every download. Chrome still creates a partial file first, so that is kept out of the user's folder.
+    let prefs = "{\"download_restrictions\":3,\"download\":{\"default_directory\":${quote("${o.profile_dir}/downloads")}}}"
+    std.sys.Fs.write_atomic("${o.profile_dir}/Default/Preferences", prefs) catch { e => fail Error.Launch { why: "$e" } }
     let child = spawn_browser(o)?
     let guarded: Result<std.sys.IoChild, Error> = try { Result.Ok(spawn_guard(child.pid(), o.profile_dir)?) } catch { e => Result.Err(e) }
     let guard = match move guarded {
@@ -232,7 +235,7 @@ pub fn Page.open(url: str, timeout_ms: u64) -> Page
     let ws = dial(url)?
     let p = Page {
         ws, target: "", session: "", next_id: 0, loaded: false, crashed: false, timeout_ms,
-        routes: [], children: [], frames: [], acted: Frame { session: "", id: "" }, dialogs: [], accept_dialogs: false, loading: false, moved: false, opened: [],
+        routes: [], children: [], frames: [], acted: Frame { session: "", id: "" }, dialogs: [], accept_dialogs: false, loading: false, moved: false, notes: [],
     }
     let ready: Result<(), Error> = try { Result.Ok(p.attach()?) } catch { e => Result.Err(e) }
     match move ready {
@@ -245,7 +248,7 @@ pub fn Page.open(url: str, timeout_ms: u64) -> Page
 }
 
 priv fn Page.drop_connection(move p: Page) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
-    let Page { ws, target: _, session: _, next_id: _, loaded: _, crashed: _, timeout_ms: _, routes: _, children: _, frames: _, acted: _, dialogs: _, accept_dialogs: _, loading: _, moved: _, opened: _ } = move p
+    let Page { ws, target: _, session: _, next_id: _, loaded: _, crashed: _, timeout_ms: _, routes: _, children: _, frames: _, acted: _, dialogs: _, accept_dialogs: _, loading: _, moved: _, notes: _ } = move p
     ws.abort()
 }
 
@@ -377,7 +380,9 @@ priv fn Page.on_event(mut p: Page, method: str, session: str, msg: str)
     } else if method == "Page.frameNavigated" {
         if param(msg, "frame", "id") == p.target { p.moved = true; p.frames.clear() }
     } else if method == "Page.windowOpen" {
-        p.opened.push(param(msg, "url", ""))
+        p.notes.push("The page opened ${param(msg, "url", "")} in a new tab. Red Cell can't use other tabs yet, so open that address to see it.")
+    } else if method == "Page.downloadWillBegin" {
+        p.notes.push("Blocked a download: ${param(msg, "suggestedFilename", "")} from ${param(msg, "url", "")} Red Cell can't download files yet.")
     } else if method == "Page.javascriptDialogOpening" {
         p.dialogs.push(param(msg, "message", ""))
         // Saying OK to a prompt keeps the text it suggests.
@@ -516,7 +521,8 @@ pub fn Page.settle(mut p: Page)
     }
 }
 
-/// What the page did since the last call, one sentence each: moved, showed a dialog or opened a tab.
+/// What the page did since the last call, one sentence each: moved, showed a dialog, opened a tab or
+/// tried to download a file.
 pub fn Page.news(mut p: Page) -> Vec<str>
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
     let out: Vec<str> = []
@@ -528,9 +534,9 @@ pub fn Page.news(mut p: Page) -> Vec<str>
     for d in p.dialogs {
         out.push(if p.accept_dialogs { "Said OK to a dialog: $d" } else { "Cancelled a dialog: $d To say OK, repeat this with accept set to true." })
     }
-    for u in p.opened { out.push("The page opened $u in a new tab. Red Cell can't use other tabs yet, so open that address to see it.") }
+    for n in p.notes { out.push(n.clone()) }
     p.dialogs.clear()
-    p.opened.clear()
+    p.notes.clear()
     out
 }
 
