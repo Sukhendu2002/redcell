@@ -1,0 +1,642 @@
+/// A small Chrome DevTools Protocol client with Playwright-style, auto-waiting page actions.
+namespace redcell
+
+/// Everything that can go wrong while driving the browser.
+pub enum Error {
+    Launch { why: str },
+    Transport { why: str },
+    Timeout { what: str },
+    Protocol { method: str, reply: str },
+    Script { why: str },
+    BadReply { what: str },
+}
+
+impl std.Show for Error {
+    fn show(x: Self, mut s: str) {
+        match x {
+            Error.Launch { why } => { s.push("could not start the browser: "); s.push(why) },
+            Error.Transport { why } => { s.push("connection lost: "); s.push(why) },
+            Error.Timeout { what } => { s.push("timed out: "); s.push(what) },
+            Error.Protocol { method, reply } => { s.push(method); s.push(" failed: "); s.push(reply) },
+            Error.Script { why } => { s.push("page script threw: "); s.push(why) },
+            Error.BadReply { what } => { s.push("unexpected reply to "); s.push(what) },
+        }
+    }
+}
+
+/// How to start Chromium.
+pub struct LaunchOptions {
+    pub executable: str
+    pub profile_dir: str
+    pub timeout_ms: u64 = 30_000
+}
+
+/// A running browser. Close it with `Browser.close`.
+pub struct Browser {
+    priv child: std.sys.IoChild
+    priv url: str
+    priv profile_dir: str
+    priv timeout_ms: u64
+}
+
+/// What to do with requests whose URL contains `url_part`.
+pub struct Route {
+    pub url_part: str
+    /// `.None` blocks the request. `.Some(body)` answers it with `body`.
+    pub body: Option<str>
+    pub content_type: str = "text/html"
+}
+
+/// A cross-site iframe, which Chrome runs as a separate target.
+priv struct Child {
+    session: str
+    frame: str
+    url: str
+}
+
+/// One tab, with its own connection, so tabs can be driven from separate tasks.
+pub struct Page {
+    priv ws: http.WsConn
+    priv target: str
+    priv session: str
+    priv next_id: u64
+    priv loaded: bool
+    priv crashed: bool
+    pub timeout_ms: u64
+    priv routes: Vec<Route>
+    priv children: Vec<Child>
+    /// Messages of the dialogs that were dismissed automatically.
+    pub dialogs: Vec<str>
+}
+
+/// Encodes `s` as a JSON string, which is also a valid JavaScript string.
+pub fn quote(s: str) -> str {
+    std.json.encode<str>(s)
+}
+
+priv fn read_port_file(path: str) -> Option<str> needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(path) ?? ""
+    let lines = text.lines()
+    if lines.len() < 2 { return .None }
+    .Some("ws://127.0.0.1:${lines[0]}${lines[1]}")
+}
+
+priv fn spawn_browser(o: LaunchOptions) -> std.sys.IoChild needs { std.sys.Process } fails { Error } {
+    let cmd = std.sys.command(o.executable)
+    for a in [
+        "--headless=new", "--no-sandbox", "--remote-debugging-port=0", "--no-first-run", "--no-default-browser-check",
+        "--disable-extensions", "--disable-component-extensions-with-background-pages", "--disable-default-apps",
+        "--disable-background-networking", "--disable-component-update", "--disable-sync", "--disable-breakpad",
+        "--disable-client-side-phishing-detection", "--disable-field-trial-config", "--metrics-recording-only",
+        "--disable-background-timer-throttling", "--disable-renderer-backgrounding", "--disable-back-forward-cache",
+        "--disable-popup-blocking", "--disable-hang-monitor", "--disable-ipc-flooding-protection",
+        "--allow-pre-commit-input", "--password-store=basic", "--use-mock-keychain", "--force-color-profile=srgb",
+        "--disable-dev-shm-usage", "--disable-gpu", "--mute-audio", "--hide-scrollbars", "--window-size=1280,800",
+        "--enable-features=CDPScreenshotNewSurface",
+        "--disable-features=Translate,MediaRouter,OptimizationHints,HttpsUpgrades,PaintHolding,DestroyProfileOnBrowserClose",
+    ] {
+        std.sys.arg(mut cmd, a)
+    }
+    std.sys.arg(mut cmd, "--user-data-dir=${o.profile_dir}")
+    std.sys.arg(mut cmd, "about:blank")
+    let opts = std.sys.SpawnOptions {
+        stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true,
+    }
+    std.sys.spawn_io(cmd, opts) catch { e => fail Error.Launch { why: "$e" } }
+}
+
+priv fn wait_endpoint(o: LaunchOptions) -> str needs { std.sys.Fs, std.sys.Clock } fails { Error } {
+    let deadline = std.sys.Clock.now() + o.timeout_ms * 1_000_000
+    let path = "${o.profile_dir}/DevToolsActivePort"
+    while std.sys.Clock.now() < deadline {
+        if read_port_file(path) is .Some(url) { return url.clone() }
+        std.time.sleep(std.time.millis(2))
+    }
+    fail Error.Timeout { what: "waiting for the browser to start" }
+}
+
+priv fn dial(url: str) -> http.WsConn
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    fails { Error } {
+    let cfg = http.WsDialConfig {
+        allow_insecure: true,
+        allow_private_ips: true,
+        client: http.WsClientConfig { max_frame_bytes: 268_435_456, max_message_bytes: 268_435_456 },
+    }
+    // Many tabs opening at once overflow Chrome's listen queue. Linux retries those connections by
+    // itself, but macOS resets them, so they are dialled again here.
+    let deadline = std.sys.Clock.now() + 5_000_000_000
+    loop {
+        return http.WsConn.connect(url, [], .None, cfg) catch {
+            e => {
+                if !was_reset(e) || std.sys.Clock.now() >= deadline { fail Error.Transport { why: "$e" } }
+                std.time.sleep(std.time.millis(5))
+                continue
+            },
+        }
+    }
+}
+
+priv fn was_reset(e: http.WsConnError) -> bool {
+    match e {
+        http.WsConnError.Transport(http.FetchError.Network { err }) => match err.kind {
+            std.sys.IoKind.Other { code } => code == std.os.ECONNRESET,
+            std.sys.IoKind.BrokenPipe => true,
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// Starts the browser.
+pub fn Browser.launch(o: LaunchOptions) -> Browser
+    needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Error } {
+    let _ = (try std.sys.Fs.remove_tree(o.profile_dir)).ok()
+    std.sys.Fs.make_dir_all(o.profile_dir) catch { e => fail Error.Launch { why: "$e" } }
+    let child = spawn_browser(o)?
+    let found: Result<str, Error> = try { Result.Ok(wait_endpoint(o)?) } catch { e => Result.Err(e) }
+    match move found {
+        .Ok(url) => Browser { child, url, profile_dir: o.profile_dir.clone(), timeout_ms: o.timeout_ms },
+        .Err(e) => {
+            child.abort()
+            fail e
+        },
+    }
+}
+
+/// The browser's process ID.
+pub fn Browser.pid(b: Browser) -> u32 { b.child.pid() }
+
+/// The address other connections can use.
+pub fn Browser.endpoint(b: Browser) -> str { b.url.clone() }
+
+/// Stops the browser and deletes its temporary profile.
+pub fn Browser.close(move b: Browser) needs { std.sys.Process, std.sys.Fs } {
+    let Browser { child, url: _, profile_dir, timeout_ms: _ } = move b
+    child.abort()
+    let _ = (try std.sys.Fs.remove_tree(profile_dir)).ok()
+}
+
+/// Opens a new tab in the browser at `url`.
+pub fn Page.open(url: str, timeout_ms: u64) -> Page
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { Error } {
+    let ws = dial(url)?
+    let p = Page {
+        ws, target: "", session: "", next_id: 0, loaded: false, crashed: false, timeout_ms,
+        routes: [], children: [], dialogs: [],
+    }
+    let ready: Result<(), Error> = try { Result.Ok(p.attach()?) } catch { e => Result.Err(e) }
+    match move ready {
+        .Ok(_) => p,
+        .Err(e) => {
+            p.drop_connection()
+            fail e
+        },
+    }
+}
+
+priv fn Page.drop_connection(move p: Page) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    let Page { ws, target: _, session: _, next_id: _, loaded: _, crashed: _, timeout_ms: _, routes: _, children: _, dialogs: _ } = move p
+    ws.abort()
+}
+
+/// Closes the tab.
+pub fn Page.close(move p: Page) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    p.timeout_ms = 2000
+    let target = p.target.clone()
+    p.session = ""
+    let _ = (try p.call("Target.closeTarget", "{\"targetId\":${quote(target)}}")).ok()
+    p.drop_connection()
+}
+
+priv fn Page.attach(mut p: Page)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let made = p.call("Target.createTarget", "{\"url\":\"about:blank\"}")?
+    p.target = result_str(made, "targetId")?
+    let att = p.call("Target.attachToTarget", "{\"targetId\":${quote(p.target)},\"flatten\":true}")?
+    p.session = result_str(att, "sessionId")?
+    let _ = p.call("Page.enable", "{}")?
+    let _ = p.call("Inspector.enable", "{}")?
+    let _ = p.call("Page.addScriptToEvaluateOnNewDocument", "{\"source\":${quote(HELPER)}}")?
+    let _ = p.call("Target.setAutoAttach", auto_attach(false))?
+    let _ = p.evaluate(HELPER)?
+}
+
+/// Attaches to cross-site iframes. Pausing them until their network rules are in place slows every
+/// page load by about 6 ms, so that only happens on tabs that have rules.
+priv fn auto_attach(pause: bool) -> str {
+    "{\"autoAttach\":true,\"waitForDebuggerOnStart\":$pause,\"flatten\":true}"
+}
+
+priv fn result_str(reply: str, key: str) -> str fails { Error } {
+    try { std.json.Cursor.new(reply).field("result")?.field(key)?.as_str()? } catch {
+        _ => fail Error.BadReply { what: key.clone() },
+    }
+}
+
+/// One reply, or `id` 0 after an event was handled.
+priv struct Incoming {
+    id: u64
+    failed: bool
+    text: str
+}
+
+/// Sends a command to `session` without waiting, and returns its id.
+priv fn Page.send_to(mut p: Page, session: str, method: str, params: str) -> u64
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    p.next_id += 1
+    let id = p.next_id
+    let msg = "{\"id\":$id,\"method\":\"$method\",\"params\":$params"
+    if session.len() > 0 { msg.push(",\"sessionId\":\"$session\"") }
+    msg.push("}")
+    let deadline = std.sys.Clock.now() + p.timeout_ms * 1_000_000
+    p.ws.send_text(msg, deadline) catch { e => fail Error.Transport { why: "$e" } }
+    id
+}
+
+pub fn Page.send(mut p: Page, method: str, params: str) -> u64
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let session = p.session.clone()
+    p.send_to(session, method, params)?
+}
+
+/// Reads one message. Events are handled here, so dialogs, network rules and new iframes are
+/// answered while a command is waiting.
+priv fn Page.pump(mut p: Page, deadline: u64, what: str) -> Incoming
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    if p.crashed { fail Error.Transport { why: "the page crashed" } }
+    let ev = p.ws.next_event(deadline) catch {
+        e => {
+            if std.sys.Clock.now() >= deadline { fail Error.Timeout { what: what.clone() } }
+            fail Error.Transport { why: "$e" }
+        },
+    }
+    match move ev {
+        .Some(http.WsEvent.Message(http.WsMessage.Text(t))) => {
+            let (id, failed, method, session): (u64, bool, str, str) = try {
+                let c = std.json.Cursor.new(t)
+                let id = c.opt_u64("id")? ?? 0
+                if id > 0 { (id, c.get_field("error")? is .Some(_), "", "") } else {
+                    (0, false, c.str_or("method", "")?, c.str_or("sessionId", "")?)
+                }
+            } catch {
+                _ => fail Error.BadReply { what: what.clone() },
+            }
+            if id == 0 { p.on_event(method, session, t)? }
+            Incoming { id, failed, text: t }
+        },
+        .Some(http.WsEvent.Closed(_)) => fail Error.Transport { why: "the browser closed the connection" },
+        .None => fail Error.Transport { why: "the browser closed the connection" },
+        _ => Incoming { id: 0, failed: false, text: "" },
+    }
+}
+
+priv fn param(msg: str, a: str, b: str) -> str {
+    try {
+        let c = std.json.Cursor.new(msg).field("params")?
+        if b.is_empty() { c.str_or(a, "")? } else { c.field(a)?.str_or(b, "")? }
+    } catch {
+        _ => "",
+    }
+}
+
+priv fn Page.on_event(mut p: Page, method: str, session: str, msg: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    if method == "Page.loadEventFired" {
+        if session == p.session { p.loaded = true }
+    } else if method == "Page.javascriptDialogOpening" {
+        p.dialogs.push(param(msg, "message", ""))
+        let _ = p.send_to(session, "Page.handleJavaScriptDialog", "{\"accept\":false}")?
+    } else if method == "Inspector.targetCrashed" {
+        if session == p.session { p.crashed = true; fail Error.Transport { why: "the page crashed" } }
+    } else if method == "Fetch.requestPaused" {
+        p.on_request(session, msg)?
+    } else if method == "Target.attachedToTarget" {
+        let child = param(msg, "sessionId", "")
+        if param(msg, "targetInfo", "type") == "iframe" {
+            p.children.push(Child { session: child.clone(), frame: param(msg, "targetInfo", "targetId"), url: param(msg, "targetInfo", "url") })
+            let _ = p.send_to(child, "Page.enable", "{}")?
+            let _ = p.send_to(child, "Page.addScriptToEvaluateOnNewDocument", "{\"source\":${quote(HELPER)}}")?
+            let _ = p.send_to(child, "Target.setAutoAttach", auto_attach(p.routes.len() > 0))?
+            let _ = p.send_to(child, "Runtime.evaluate", "{\"expression\":${quote(HELPER)}}")?
+            if p.routes.len() > 0 { let _ = p.send_to(child, "Fetch.enable", "{}")? }
+        }
+        let _ = p.send_to(child, "Runtime.runIfWaitingForDebugger", "{}")?
+    } else if method == "Target.detachedFromTarget" {
+        let gone = param(msg, "sessionId", "")
+        p.children.retain { c => c.session != gone }
+    } else if method == "Target.targetInfoChanged" {
+        let id = param(msg, "targetInfo", "targetId")
+        let url = param(msg, "targetInfo", "url")
+        for c in mut p.children { if c.frame == id { c.url = url.clone() } }
+    }
+}
+
+priv fn Page.on_request(mut p: Page, session: str, msg: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let id = param(msg, "requestId", "")
+    let url = param(msg, "request", "url")
+    let answer = ""
+    let found = false
+    for r in p.routes {
+        if !found && url.contains(r.url_part) {
+            found = true
+            if r.body is .Some(body) {
+                let b64 = std.enc.base64_str(body, std.enc.Base64.Standard)
+                answer = "{\"requestId\":\"$id\",\"responseCode\":200,\"responseHeaders\":[{\"name\":\"content-type\",\"value\":${quote(r.content_type)}},{\"name\":\"access-control-allow-origin\",\"value\":\"*\"}],\"body\":\"$b64\"}"
+            }
+        }
+    }
+    let _ = if !found {
+        p.send_to(session, "Fetch.continueRequest", "{\"requestId\":\"$id\"}")?
+    } else if answer.is_empty() {
+        p.send_to(session, "Fetch.failRequest", "{\"requestId\":\"$id\",\"errorReason\":\"BlockedByClient\"}")?
+    } else {
+        p.send_to(session, "Fetch.fulfillRequest", answer)?
+    }
+}
+
+/// Adds a network rule for this tab.
+pub fn Page.route(mut p: Page, move r: Route)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    p.routes.push(r)
+    if p.routes.len() == 1 {
+        let _ = p.call("Target.setAutoAttach", auto_attach(true))?
+        let _ = p.call("Fetch.enable", "{}")?
+    }
+}
+
+priv fn Page.wait(mut p: Page, id: u64, method: str) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let deadline = std.sys.Clock.now() + p.timeout_ms * 1_000_000
+    loop {
+        let m = p.pump(deadline, method)?
+        if m.id == id {
+            if m.failed { fail Error.Protocol { method: method.clone(), reply: m.text } }
+            return m.text
+        }
+    }
+}
+
+/// Sends one protocol command and returns the whole JSON reply.
+pub fn Page.call(mut p: Page, method: str, params: str) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let id = p.send(method, params)?
+    p.wait(id, method)?
+}
+
+/// Handles events for `ms` milliseconds, so a page keeps running between commands.
+pub fn Page.idle(mut p: Page, ms: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let deadline = std.sys.Clock.now() + ms * 1_000_000
+    while std.sys.Clock.now() < deadline {
+        let _ = p.pump(deadline, "idle") catch {
+            Error.Timeout { .. } => return,
+            _ => ?,
+        }
+    }
+}
+
+/// Waits for the replies to commands `first..=last`, all of which must succeed.
+priv fn Page.wait_batch(mut p: Page, first: u64, last: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let deadline = std.sys.Clock.now() + p.timeout_ms * 1_000_000
+    let left = last - first + 1
+    while left > 0 {
+        let m = p.pump(deadline, "waiting for input")?
+        if m.id >= first && m.id <= last {
+            left -= 1
+            if m.failed { fail Error.Protocol { method: "input", reply: m.text } }
+        }
+    }
+}
+
+/// Opens `url` and waits for its `load` event.
+pub fn Page.goto(mut p: Page, url: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    p.loaded = false
+    let reply = p.call("Page.navigate", "{\"url\":${quote(url)}}")?
+    let bad = try { std.json.Cursor.new(reply).field("result")?.str_or("errorText", "")? } catch { _ => "" }
+    if bad.len() > 0 { fail Error.Protocol { method: "Page.navigate", reply: bad } }
+    let deadline = std.sys.Clock.now() + p.timeout_ms * 1_000_000
+    while !p.loaded { let _ = p.pump(deadline, "waiting for the page to load")? }
+}
+
+/// Runs a JavaScript expression, awaits it if it is a promise, and returns its value as JSON.
+pub fn Page.evaluate(mut p: Page, expression: str) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let session = p.session.clone()
+    p.evaluate_in(session, expression)?
+}
+
+priv fn Page.evaluate_in(mut p: Page, session: str, expression: str) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let id = p.send_to(
+        session,
+        "Runtime.evaluate",
+        "{\"expression\":${quote(expression)},\"awaitPromise\":true,\"returnByValue\":true,\"userGesture\":true}",
+    )?
+    let reply = p.wait(id, "Runtime.evaluate")?
+    let out: Result<str, str> = try {
+        let r = std.json.Cursor.new(reply).field("result")?
+        if r.get_field("exceptionDetails")? is .Some(d) {
+            let why = if d.get_field("exception")? is .Some(x) { x.str_or("description", "unknown error")? } else { "unknown error" }
+            Result.Err(why)
+        } else if r.field("result")?.get_field("value")? is .Some(v) {
+            Result.Ok(std.text.from_utf8_slice(v.raw()?)?)
+        } else {
+            Result.Ok("null")
+        }
+    } catch {
+        _ => fail Error.BadReply { what: "Runtime.evaluate" },
+    }
+    match move out {
+        .Ok(v) => v,
+        .Err(why) => fail Error.Script { why },
+    }
+}
+
+priv fn json_text(v: str) -> str fails { Error } {
+    std.json.decode<str>(v) catch { _ => fail Error.BadReply { what: "a text value" } }
+}
+
+priv fn Page.budget(p: Page) -> u64 { p.timeout_ms - p.timeout_ms / 10 }
+
+/// Waits until `target` is visible, enabled, still and uncovered, then clicks it with real mouse
+/// input. If something else moves under the pointer first, the page never sees the click and
+/// Red Cell tries again. `target` is a CSS selector, or a snapshot ref such as `@e3`.
+pub fn Page.click(mut p: Page, target: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let session = p.session.clone()
+    p.click_in(session, target, 0.0, 0.0)?
+}
+
+/// Clicks inside the cross-site iframe whose URL contains `url_part`.
+pub fn Page.frame_click(mut p: Page, url_part: str, target: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let (session, frame) = p.child(url_part)?
+    let owner = p.call("DOM.getFrameOwner", "{\"frameId\":\"$frame\"}")?
+    let node: u64 = try { std.json.Cursor.new(owner).field("result")?.field("backendNodeId")?.as_u64()? } catch { _ => fail Error.BadReply { what: "DOM.getFrameOwner" } }
+    let boxed = p.call("DOM.getBoxModel", "{\"backendNodeId\":$node}")?
+    let (x, y): (f64, f64) = try {
+        let q = std.json.Cursor.new(boxed).field("result")?.field("model")?.field("content")?
+        (q.index(0)?.as_f64()?, q.index(1)?.as_f64()?)
+    } catch {
+        _ => fail Error.BadReply { what: "DOM.getBoxModel" },
+    }
+    p.click_in(session, target, x, y)?
+}
+
+/// Runs JavaScript inside the cross-site iframe whose URL contains `url_part`.
+pub fn Page.frame_evaluate(mut p: Page, url_part: str, expression: str) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let (session, _) = p.child(url_part)?
+    p.evaluate_in(session, expression)?
+}
+
+priv fn Page.child(mut p: Page, url_part: str) -> (str, str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let deadline = std.sys.Clock.now() + p.timeout_ms * 1_000_000
+    loop {
+        for c in p.children { if c.url.contains(url_part) { return (c.session.clone(), c.frame.clone()) } }
+        let _ = p.pump(deadline, "waiting for the iframe $url_part")?
+    }
+}
+
+priv fn Page.click_in(mut p: Page, session: str, target: str, left_x: f64, top_y: f64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let deadline = std.sys.Clock.now() + p.budget() * 1_000_000
+    while std.sys.Clock.now() < deadline {
+        let left = (deadline - std.sys.Clock.now()) / 1_000_000
+        let at = p.evaluate_in(session, "__rc.act(${quote(target)},1,$left)")?
+        let (x, y): (f64, f64) = try {
+            let c = std.json.Cursor.new(at)
+            (c.field("x")?.as_f64()? + left_x, c.field("y")?.as_f64()? + top_y)
+        } catch {
+            _ => fail Error.BadReply { what: "click" },
+        }
+        let first = p.send("Input.dispatchMouseEvent", "{\"type\":\"mouseMoved\",\"x\":$x,\"y\":$y}")?
+        let _ = p.send(
+            "Input.dispatchMouseEvent",
+            "{\"type\":\"mousePressed\",\"x\":$x,\"y\":$y,\"button\":\"left\",\"clickCount\":1}",
+        )?
+        let last = p.send(
+            "Input.dispatchMouseEvent",
+            "{\"type\":\"mouseReleased\",\"x\":$x,\"y\":$y,\"button\":\"left\",\"clickCount\":1}",
+        )?
+        p.wait_batch(first, last)?
+        // Asked separately: a script call batched with mouse input makes Chrome wait for a frame.
+        // If the click navigated, the new page has nothing to report, and the click worked.
+        let landed = p.evaluate_in(session, "window.__rc?__rc.landed():'ok'") catch {
+            Error.Protocol { .. } => "",
+            _ => ?,
+        }
+        if landed != "\"moved\"" { return }
+    }
+    fail Error.Timeout { what: "$target kept moving away from the pointer" }
+}
+
+/// Waits for an input, selects what's in it and types `value` over it.
+pub fn Page.fill(mut p: Page, target: str, value: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let _ = p.evaluate("__rc.act(${quote(target)},2,${p.budget()})")?
+    let _ = p.call("Input.insertText", "{\"text\":${quote(value)}}")?
+}
+
+/// Waits for an element and returns its text.
+pub fn Page.text_content(mut p: Page, target: str) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    json_text(p.evaluate("__rc.act(${quote(target)},3,${p.budget()})")?)?
+}
+
+/// A short text view of the page for an agent: one line per heading, control or text run.
+/// Controls carry a ref (`e3`) that `click`, `fill` and `text_content` accept as `@e3`.
+pub fn Page.snapshot(mut p: Page) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    json_text(p.evaluate("__rc.snap()")?)?
+}
+
+/// The page's title.
+pub fn Page.title(mut p: Page) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    json_text(p.evaluate("document.title")?)?
+}
+
+/// Takes a PNG screenshot of the visible page.
+pub fn Page.screenshot(mut p: Page) -> Vec<u8>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let reply = p.call("Page.captureScreenshot", "{\"format\":\"png\",\"optimizeForSpeed\":true}")?
+    let b64 = result_str(reply, "data")?
+    std.enc.base64_decode_vec(b64, std.enc.Base64.Standard) catch { _ => fail Error.BadReply { what: "screenshot" } }
+}
+
+/// Replaces the page's HTML.
+pub fn Page.set_content(mut p: Page, html: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let _ = p.evaluate("document.open();document.write(${quote(html)});document.close()")?
+}
+
+/// Types `text` one key at a time.
+pub fn Page.type_text(mut p: Page, target: str, text: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let _ = p.evaluate("__rc.act(${quote(target)},2,${p.budget()})")?
+    let first = p.next_id + 1
+    for c in text.chars() {
+        let k = ""
+        std.text.push_char(mut k, c)
+        let q = quote(k)
+        let _ = p.send("Input.dispatchKeyEvent", "{\"type\":\"keyDown\",\"key\":$q,\"text\":$q}")?
+        let _ = p.send("Input.dispatchKeyEvent", "{\"type\":\"keyUp\",\"key\":$q}")?
+    }
+    let last = p.next_id
+    if last >= first { p.wait_batch(first, last)? }
+}
+
+/// Picks the option whose value or label is `value`.
+pub fn Page.select_option(mut p: Page, target: str, value: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let _ = p.evaluate("__rc.select(${quote(target)},${quote(value)},${p.budget()})")?
+}
+
+/// Ticks a checkbox or radio button, if it isn't already ticked.
+pub fn Page.check(mut p: Page, target: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    if p.evaluate("__rc.checked(${quote(target)},${p.budget()})")? == "true" { return }
+    p.click(target)?
+}
+
+/// How many elements match.
+pub fn Page.count(mut p: Page, target: str) -> u64
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    std.num.parse_u64(p.evaluate("__rc.find(${quote(target)}).length")?) catch { _ => fail Error.BadReply { what: "count" } }
+}
+
+/// The visible text of match number `n`, counting from 0.
+pub fn Page.inner_text(mut p: Page, target: str, n: u64) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    json_text(p.evaluate("__rc.find(${quote(target)})[$n].innerText")?)?
+}
+
+/// Waits until a match is visible (`want` true) or hidden or gone (`want` false).
+pub fn Page.wait_for(mut p: Page, target: str, want: bool)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let _ = p.evaluate("__rc.wait(${quote(target)},$want,${p.budget()})")?
+}
+
+/// Goes back in history and waits for the page to load.
+pub fn Page.go_back(mut p: Page)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let h = p.call("Page.getNavigationHistory", "{}")?
+    let id: u64 = try {
+        let r = std.json.Cursor.new(h).field("result")?
+        let at = r.field("currentIndex")?.as_u64()?
+        if at == 0 { std.u64.MAX } else { r.field("entries")?.index(at - 1)?.field("id")?.as_u64()? }
+    } catch {
+        _ => fail Error.BadReply { what: "Page.getNavigationHistory" },
+    }
+    if id == std.u64.MAX { fail Error.Script { why: "there is no earlier page" } }
+    p.loaded = false
+    let _ = p.call("Page.navigateToHistoryEntry", "{\"entryId\":$id}")?
+    let deadline = std.sys.Clock.now() + p.timeout_ms * 1_000_000
+    while !p.loaded { let _ = p.pump(deadline, "waiting for the page to load")? }
+}

@@ -1,0 +1,286 @@
+/// The feasibility lab: speed cases, feature checks, parallel tabs, a long run and a crash test.
+namespace redcell
+
+priv const RECIPE: str = "data:text/html,<title>Plum tart</title><h1>Plum tart</h1><ul id=parts><li>6 plums<li>1 sheet of pastry</ul>"
+priv const COOKBOOK: str = "data:text/html,<title>Cookbook</title><label>Find a recipe <input value=plum></label><button onclick=\"window.kept='plum tart'\">Keep recipe</button>"
+
+priv fn need(ok: bool, what: str) fails { Error } {
+    if !ok { fail Error.Script { why: "check failed: $what" } }
+}
+
+priv fn bakery(mut p: Page)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    p.set_content(BAKERY)?
+    p.fill("placeholder:Find a bake", "tart")?
+    p.click("role:button:Show bakes")?
+    need(p.count("#shelf li")? == 1, "one tart")?
+    p.click("role:button:Take Plum tart")?
+    p.fill("placeholder:Find a bake", "loaf")?
+    p.select_option("label:Kind", "bread")?
+    p.fill("label:Budget", "6")?
+    p.click("role:button:Show bakes")?
+    need(p.count("#shelf li")? == 1, "one loaf within budget")?
+    p.click("role:button:Take Rye loaf")?
+    p.fill("label:Name", "Mira")?
+    p.click("role:button:Book pickup")?
+    need(p.text_content("#basket")? == "2 bakes, 11 coins", "the basket")?
+    need(p.text_content("#ticket")? == "Ready for Mira: Plum tart and Rye loaf", "the ticket")?
+}
+
+priv fn rota(mut p: Page)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    p.set_content(ROTA)?
+    p.select_option("label:Day", "Friday")?
+    p.fill("label:Job", "baking")?
+    p.check("label:Gaps only")?
+    p.click("role:button:Show rota")?
+    need(p.count("#rota li")? == 1, "one gap")?
+    need(p.inner_text("#rota li", 0)?.contains("late baking: nobody"), "the right shift")?
+    p.click("role:button:Cover Friday late baking")?
+    need(p.text_content("role:status")? == "Friday late baking is covered", "the news")?
+}
+
+priv fn form(mut p: Page)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    p.set_content(FORM)?
+    for i in 0..24u64 { p.fill("#f$i", "value $i")? }
+    for i in 0..6u64 { p.select_option("#s$i", "b")? }
+    for i in 0..6u64 { p.check("#c$i")? }
+    p.click("role:button:Send")?
+    need(p.title()?.contains("value 23,b,b,b,b,b,b,true,true,true,true,true,true"), "every field")?
+}
+
+priv fn cookbook(mut p: Page)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    p.goto(COOKBOOK)?
+    need(p.evaluate("__rc.find('label:Find a recipe')[0].value")? == "\"plum\"", "the search")?
+    p.goto(RECIPE)?
+    need(p.title()? == "Plum tart", "the recipe title")?
+    need(p.inner_text("#parts", 0)?.contains("pastry"), "the ingredients")?
+    p.go_back()?
+    p.click("role:button:Keep recipe")?
+    need(p.evaluate("window.kept")? == "\"plum tart\"", "kept")?
+}
+
+/// Runs speed case `name` once.
+priv fn speed_case(mut p: Page, name: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    if name == "open" {
+        p.goto("data:text/html,<title>Hello</title>")?
+        need(p.title()? == "Hello", "title")?
+    } else if name == "read" {
+        p.set_content("<p id=tea>Tea is at four</p>")?
+        need(p.text_content("#tea")? == "Tea is at four", "text")?
+    } else if name == "script" {
+        p.set_content("<p>x</p>")?
+        need(p.evaluate("({total:[2,3,4].reduce((a,b)=>a+b),late:false})")? == "{\"total\":9,\"late\":false}", "json")?
+    } else if name == "click" {
+        p.set_content("<button onclick='window.rung=event.isTrusted'>Ring</button>")?
+        p.click("button")?
+        need(p.evaluate("window.rung")? == "true", "a trusted click")?
+    } else if name == "fill" {
+        p.set_content("<input id=town value=Oslo>")?
+        p.fill("#town", "Bergen")?
+        need(p.evaluate("town.value")? == "\"Bergen\"", "filled")?
+    } else if name == "type" {
+        p.set_content("<input id=word onkeydown='window.keys=(window.keys||0)+1'>")?
+        p.type_text("#word", "tulip")?
+        need(p.evaluate("word.value+window.keys")? == "\"tulip5\"", "typed")?
+    } else if name == "count" {
+        let h = ""
+        for i in 0..30u64 { h.push("<i>$i</i>") }
+        p.set_content(h)?
+        need(p.count("i")? == 30, "count")?
+    } else if name == "nth" {
+        p.set_content("<b>red</b><b>green</b><b>blue</b>")?
+        need(p.inner_text("b", 1)? == "green", "the second")?
+    } else if name == "by_role" {
+        p.set_content("<a href=x>Send</a><div role=button>Send letter</div>")?
+        need(p.count("role:button:Send")? == 1, "role")?
+    } else if name == "by_text" {
+        p.set_content("<p>Rain by noon</p><p>Sun by three</p>")?
+        need(p.count("text:noon")? == 1, "text")?
+    } else if name == "wait" {
+        p.set_content("<p id=kettle>cold</p>")?
+        let _ = p.evaluate("setTimeout(()=>kettle.outerHTML='<p id=steam>hot</p>',20)")?
+        p.wait_for("#steam", true)?
+        p.wait_for("#kettle", false)?
+    } else if name == "screenshot" {
+        p.set_content("<h2>Say cheese</h2>")?
+        need(p.screenshot()?.len() > 1000, "png")?
+    } else if name == "bakery" { bakery(mut p)? }
+    else if name == "rota" { rota(mut p)? }
+    else if name == "cookbook" { cookbook(mut p)? }
+    else if name == "long_form" { form(mut p)? }
+    else { fail Error.Script { why: "there is no speed case called $name" } }
+}
+
+priv fn case_names() -> Vec<str> {
+    ["open", "read", "script", "click", "fill", "type", "count", "nth", "by_role", "by_text", "wait", "screenshot",
+     "bakery", "rota", "cookbook", "long_form"]
+}
+
+/// Runs every speed case `n` times on one page and returns one JSON line of times in ms.
+pub fn lab_bench(b: Browser, n: u64) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { Error } {
+    let p = Page.open(b.endpoint(), 10_000)?
+    defer p.close()
+    let out = "{"
+    for name in case_names() {
+        if out.len() > 1 { out.push(",") }
+        out.push("\"$name\":[")
+        for i in 0..n {
+            p.goto("about:blank")?
+            let t = std.sys.Clock.now()
+            speed_case(mut p, name)?
+            let ms = (std.sys.Clock.now() - t).to_f64() / 1_000_000.0
+            out.push(if i > 0 { ",$ms" } else { "$ms" })
+        }
+        out.push("]")
+    }
+    out.push("}\n")
+    out
+}
+
+/// One line per feature check. `site` and `other` serve the same files from different sites.
+pub fn lab_features(b: Browser, site: str, other: str) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { Error } {
+    let out = ""
+    let names = ["cross-site iframe", "block requests", "answer requests", "dialogs", "60 MB reply", "reload during click", "popup", "answer an iframe"]
+    for i in 0..names.len() {
+        let p = Page.open(b.endpoint(), 10_000)?
+        defer p.close()
+        let r: Result<(), Error> = try { Result.Ok(feature(mut p, i, site, other)?) } catch { e => Result.Err(e) }
+        match move r {
+            .Ok(_) => out.push("PASS ${names[i]}\n"),
+            .Err(e) => out.push("FAIL ${names[i]}: $e\n"),
+        }
+    }
+    out
+}
+
+priv fn feature(mut p: Page, i: u64, site: str, other: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    if i == 0 {
+        p.goto("$site/outer.html")?
+        p.frame_click("$other/inner.html", "#pay")?
+        need(p.frame_evaluate("inner.html", "document.title")? == "\"paid true\"", "a trusted click inside the frame")?
+        need(p.evaluate("document.querySelector('iframe').contentDocument===null")? == "true", "the frame really is cross-site")?
+    } else if i == 1 {
+        p.route(Route { url_part: "tracker.js", body: .None })?
+        p.goto("$site/net.html")?
+        need(p.evaluate("window.tracked===undefined")? == "true", "the tracker didn't run")?
+        need(p.evaluate("window.app")? == "1", "the other script did")?
+    } else if i == 2 {
+        p.route(Route { url_part: "/api/user", body: .Some("{\"name\":\"fake\"}"), content_type: "application/json" })?
+        p.goto("$site/net.html")?
+        need(p.evaluate("fetch('/api/user').then(r=>r.json()).then(j=>j.name)")? == "\"fake\"", "the fake answer")?
+    } else if i == 3 {
+        p.goto("data:text/html,<button onclick='window.r=confirm(\"Delete?\")'>x</button>")?
+        p.click("button")?
+        need(p.evaluate("window.r")? == "false", "confirm was dismissed")?
+        need(p.dialogs.len() == 1 && p.dialogs[0] == "Delete?", "the message was kept")?
+    } else if i == 4 {
+        let big = p.evaluate("'x'.repeat(60000000)")?
+        need(big.len() == 60_000_002, "every byte")?
+    } else if i == 5 {
+        for _ in 0..20u64 {
+            p.goto("$site/nav.html")?
+            p.click("#next")?
+            p.wait_for("#arrived", true) catch { Error.Protocol { .. } => p.wait_for("#arrived", true)?, _ => ? }
+        }
+    } else if i == 7 {
+        p.route(Route { url_part: "inner.html", body: .Some("<title>mocked</title>") })?
+        p.goto("$site/outer.html")?
+        need(p.frame_evaluate("inner.html", "document.title")? == "\"mocked\"", "the mocked frame")?
+    } else {
+        p.goto("$site/nav.html")?
+        let _ = p.evaluate("window.w=window.open('/inner.html');1")?
+        p.idle(300)?
+        need(p.evaluate("window.w.document.title")? == "\"inner\"", "the popup loaded and wasn't left paused")?
+        let _ = p.evaluate("window.w.close()")?
+    }
+}
+
+priv fn tab_job(url: str, rounds: u64) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    let r: Result<(), Error> = try {
+        let p = Page.open(url, 60_000)?
+        defer p.close()
+        // With no rounds, every tab waits one second, which shows whether they really overlap.
+        if rounds == 0 { let _ = p.evaluate("new Promise(r=>setTimeout(r,1000))")? }
+        for _ in 0..rounds {
+            p.goto("about:blank")?
+            bakery(mut p)?
+            p.goto("about:blank")?
+            rota(mut p)?
+        }
+        Result.Ok(())
+    } catch {
+        e => Result.Err(e),
+    }
+    match move r { .Ok(_) => "", .Err(e) => "$e" }
+}
+
+/// Drives `n` tabs at once and returns how many failed, with the first error.
+pub fn lab_tabs(b: Browser, n: u64, rounds: u64) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks } {
+    let t = std.sys.Clock.now()
+    let url = b.endpoint()
+    // `fork` gives up its thread while it waits on the network. `par_map` doesn't overlap waits.
+    let res: Vec<str> = scope {
+        let tasks: Vec<std.tasks.Task<str, std.tasks.NoError>> = Vec.new_linear()
+        for _ in 0..n { tasks.push_linear(fork { tab_job(url, rounds) }) }
+        let out: Vec<str> = []
+        for t in move tasks { out.push(std.tasks.Task.join_ok(move t)) }
+        out
+    }
+    let bad = res.filter { r => r.len() > 0 }
+    let ms = (std.sys.Clock.now() - t).to_f64() / 1_000_000.0
+    "{\"tabs\":$n,\"failed\":${bad.len()},\"ms\":$ms,\"width\":${std.tasks.Tasks.width()},\"first\":${quote(if bad.len() > 0 { bad[0].clone() } else { "" })}}\n"
+}
+
+/// Runs mixed work for `n` rounds, reporting this process's memory as it goes.
+pub fn lab_soak(b: Browser, n: u64) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.sys.Fs } fails { Error } {
+    let out = ""
+    let p = Page.open(b.endpoint(), 10_000)?
+    defer p.close()
+    let t = std.sys.Clock.now()
+    for i in 0..n {
+        p.goto("about:blank")?
+        bakery(mut p)?
+        p.goto("about:blank")?
+        rota(mut p)?
+        let _ = p.screenshot()?
+        let _ = p.snapshot()?
+        if i % 100 == 0 {
+            // A new tab each time, so opening and closing is covered too.
+            let extra = Page.open(b.endpoint(), 10_000)?
+            extra.close()
+        }
+        if i == 20 || (i + 1) % (n / 5) == 0 {
+            let st = std.sys.Fs.read_text("/proc/self/status") ?? ""
+            for l in st.lines() { if l.starts_with("VmRSS") { out.push("round ${i + 1}: ${l.trim()}\n") } }
+        }
+    }
+    out.push("${n} rounds in ${(std.sys.Clock.now() - t) / 1_000_000} ms\n")
+    out
+}
+
+/// Kills the browser in the middle of a command and reports the error and how fast it came.
+pub fn lab_crash(b: Browser) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.sys.Process } fails { Error } {
+    let out = ""
+    for how in ["tab", "browser"] {
+        let p = Page.open(b.endpoint(), 10_000)?
+        defer p.close()
+        let t = std.sys.Clock.now()
+        if how == "tab" { let _ = p.send("Page.navigate", "{\"url\":\"chrome://crash\"}")? } else { let _ = p.evaluate("1")? }
+        if how == "browser" { std.sys.Process.kill(b.pid().to_u64(), 9) catch { _ => () } }
+        let r: Result<(), Error> = try { let _ = p.evaluate("new Promise(()=>{})")?; Result.Ok(()) } catch { e => Result.Err(e) }
+        let ms = (std.sys.Clock.now() - t) / 1_000_000
+        out.push(match move r { .Ok(_) => "FAIL $how: no error\n", .Err(e) => "$how: $e, after $ms ms\n" })
+    }
+    out
+}

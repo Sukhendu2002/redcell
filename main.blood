@@ -1,0 +1,38 @@
+/// `redcell bench N | features SITE OTHER | tabs N ROUNDS | soak N | crash | mcp`, with
+/// `REDCELL_CHROME` naming the browser.
+namespace redcell
+
+pub fn main() -> u8
+    needs { std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio }
+    fails { std.sys.IoError } {
+    let a = std.os.args()
+    provide { std.sys.TlsRoots.Empty, http.LiteralLookup, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let out = run(a) catch { e => { std.sys.Stdio.eprintln("redcell: $e"); return 1 } }
+        std.sys.Stdio.write_out(out)?
+    }
+    0
+}
+
+priv fn num(a: Vec<str>, i: u64, fallback: u64) -> u64 {
+    if i < a.len() { std.num.parse_u64(a[i]) ?? fallback } else { fallback }
+}
+
+priv fn run(a: Vec<str>) -> str
+    needs { std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks }
+    fails { Error } {
+    let exe = std.sys.Env.var("REDCELL_CHROME") ?? "/usr/bin/google-chrome"
+    let b = Browser.launch(LaunchOptions { executable: exe, profile_dir: "/tmp/redcell-${std.sys.Clock.now()}" })?
+    defer b.close()
+    let verb = if a.len() > 0 { a[0].clone() } else { "bench" }
+    if verb == "mcp" {
+        let p = Page.open(b.endpoint(), 30_000)?
+        defer p.close()
+        mcp_loop(mut p) catch { e => fail Error.Transport { why: "$e" } }
+        return ""
+    }
+    if verb == "features" && a.len() == 3 { return lab_features(b, a[1], a[2])? }
+    if verb == "tabs" { return lab_tabs(b, num(a, 1, 10), num(a, 2, 3)) }
+    if verb == "soak" { return lab_soak(b, num(a, 1, 100))? }
+    if verb == "crash" { return lab_crash(b)? }
+    lab_bench(b, num(a, 1, 10))?
+}

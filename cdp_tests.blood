@@ -1,0 +1,54 @@
+/// End-to-end tests against a real Chromium. Set `REDCELL_CHROME` to its path.
+namespace redcell
+
+priv const HTML: str = "data:text/html,<title>t</title><button id=a class=b onclick='this.textContent=event.isTrusted'>x</button><button class=b>y</button><button id=off disabled>z</button><div style='position:relative'><button id=under>u</button><div style='position:absolute;inset:0;background:red'></div></div>"
+
+priv fn why(move r: Result<(), Error>) -> str {
+    match move r { .Ok(_) => "no error", .Err(e) => "$e" }
+}
+
+test "clicks, and explains every refusal" {
+    provide {
+        std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Net.Live, std.sys.Poll.Live,
+        std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup,
+    } {
+        let exe = std.sys.Env.var("REDCELL_CHROME") ?? "/usr/bin/google-chrome"
+        let b = Browser.launch(LaunchOptions { executable: exe, profile_dir: "/tmp/redcell-test", timeout_ms: 10_000 })?
+        defer b.close()
+        let p = Page.open(b.endpoint(), 10_000)?
+        defer p.close()
+        p.goto(HTML)?
+        p.click("#a")?
+        assert p.text_content("#a")? == "true"
+        p.timeout_ms = 1000
+        let strict = why(try p.click(".b"))
+        assert strict.contains("strict mode: 2 elements")
+        let off = why(try p.click("#off"))
+        assert off.contains("disabled")
+        let under = why(try p.click("#under"))
+        assert under.contains("covered by another element")
+        let gone = why(try p.click("#nope"))
+        assert gone.contains("not found")
+        let threw: Result<(), Error> = try { let _ = p.evaluate("nope()")?; Result.Ok(()) } catch { e => Result.Err(e) }
+        assert why(move threw).contains("ReferenceError")
+        assert p.title()? == "t"
+
+        // The button runs away as soon as the mouse arrives. The page behind must see no click.
+        p.goto("data:text/html,<body style='height:90vh' onclick='window.wrong=1' onmousemove='r.style.left=(r.offsetLeft+150)%25600+String.fromCharCode(112,120)'><button id=r style='position:absolute;left:0;top:40px'>run</button>")?
+        assert why(try p.click("#r")).contains("kept moving")
+        assert p.evaluate("window.wrong===undefined")? == "true"
+
+        // A parent slides for 400 ms. The click waits for it.
+        p.timeout_ms = 5000
+        p.goto("data:text/html,<style>@keyframes s{from{transform:translateX(300px)}}</style><div style='animation:s .4s linear'><button onclick='window.at=getComputedStyle(this.parentNode).transform'>slide</button></div>")?
+        p.click("button")?
+        assert p.evaluate("window.at")? == "\"none\""
+
+        p.goto("data:text/html,<title>Form</title><h1>Sign in</h1><label>Email <input id=m></label><input type=password value=hunter2 aria-label=Secret><p hidden>no</p><a href='data:text/html,<title>next</title>'>Help</a>")?
+        let s = p.snapshot()?
+        assert s.contains("# Sign in\n") && s.contains("e1 textbox Email") && s.contains("Secret = ***")
+        assert !s.contains("= hunter2") && !s.contains("\nno\n")
+        p.fill("@e1", "a@b.c")?
+        assert p.evaluate("m.value")? == "\"a@b.c\""
+    }
+}

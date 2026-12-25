@@ -1,0 +1,71 @@
+/// The pages the lab drives: a bakery order, a shop rota and a long form.
+namespace redcell
+
+priv const BAKERY: str = r##"<!doctype html>
+<title>Bakery</title>
+<form id=finder>
+  <input name=word placeholder="Find a bake">
+  <label>Kind <select name=kind><option>any<option>bread<option>sweet</select></label>
+  <label>Budget <input name=budget type=number value=50></label>
+  <button>Show bakes</button>
+</form>
+<ul id=shelf></ul>
+<p id=basket>Nothing yet</p>
+<label>Name <input id=who></label>
+<button id=book>Book pickup</button>
+<p id=ticket></p>
+<script>
+const stock = {
+  'Rye loaf': ['bread', 5], 'Olive loaf': ['bread', 8], 'Loaf cake': ['sweet', 4],
+  'Plum tart': ['sweet', 6], 'Oat biscuit': ['sweet', 2],
+};
+const taken = [];
+function take(bake) {
+  taken.push(bake);
+  basket.textContent = taken.length + ' bakes, ' + taken.reduce((sum, b) => sum + stock[b][1], 0) + ' coins';
+}
+function stack() {
+  const { word, kind, budget } = Object.fromEntries(new FormData(finder));
+  shelf.replaceChildren();
+  for (const [bake, [type, coins]] of Object.entries(stock)) {
+    if (!bake.toLowerCase().includes(word) || (kind !== 'any' && kind !== type) || coins > budget) continue;
+    const row = document.createElement('li'), button = document.createElement('button');
+    button.textContent = 'Take ' + bake;
+    button.onclick = () => take(bake);
+    row.append(type + ', ' + coins + ' coins ', button);
+    shelf.append(row);
+  }
+}
+finder.onsubmit = e => { e.preventDefault(); stack(); };
+book.onclick = () => { ticket.textContent = 'Ready for ' + who.value + ': ' + taken.join(' and '); };
+stack();
+</script>"##
+
+priv const ROTA: str = r##"<!doctype html>
+<title>Rota</title>
+<label>Day <select id=day><option>Any day<option>Friday<option>Saturday</select></label>
+<label>Job <input id=job></label>
+<label><input type=checkbox id=gaps> Gaps only</label>
+<button id=show>Show rota</button>
+<ol id=rota></ol>
+<p id=news role=status></p>
+<script>
+const shifts = [
+  ['Friday', 'early baking', 'Noor'], ['Friday', 'late baking', ''], ['Friday', 'deliveries', ''],
+  ['Saturday', 'early baking', ''], ['Saturday', 'counter', 'Ivo'],
+];
+show.onclick = () => {
+  rota.replaceChildren(...shifts
+    .filter(([when, what, person]) => (day.selectedIndex === 0 || day.value === when) && what.includes(job.value) && !(gaps.checked && person))
+    .map(([when, what, person]) => {
+      const row = document.createElement('li'), cover = document.createElement('button');
+      cover.textContent = 'Cover ' + when + ' ' + what;
+      cover.onclick = () => { news.textContent = when + ' ' + what + ' is covered'; };
+      row.append(when + ' ' + what + ': ' + (person || 'nobody') + ' ', cover);
+      return row;
+    }));
+};
+show.click();
+</script>"##
+
+priv const FORM: str = r##"<form><label>Field 00 <input id=f0></label><label>Field 01 <input id=f1></label><label>Field 02 <input id=f2></label><label>Field 03 <input id=f3></label><label>Field 04 <input id=f4></label><label>Field 05 <input id=f5></label><label>Field 06 <input id=f6></label><label>Field 07 <input id=f7></label><label>Field 08 <input id=f8></label><label>Field 09 <input id=f9></label><label>Field 10 <input id=f10></label><label>Field 11 <input id=f11></label><label>Field 12 <input id=f12></label><label>Field 13 <input id=f13></label><label>Field 14 <input id=f14></label><label>Field 15 <input id=f15></label><label>Field 16 <input id=f16></label><label>Field 17 <input id=f17></label><label>Field 18 <input id=f18></label><label>Field 19 <input id=f19></label><label>Field 20 <input id=f20></label><label>Field 21 <input id=f21></label><label>Field 22 <input id=f22></label><label>Field 23 <input id=f23></label><label>Pick 0 <select id=s0><option>a<option>b<option>c</select></label><label>Pick 1 <select id=s1><option>a<option>b<option>c</select></label><label>Pick 2 <select id=s2><option>a<option>b<option>c</select></label><label>Pick 3 <select id=s3><option>a<option>b<option>c</select></label><label>Pick 4 <select id=s4><option>a<option>b<option>c</select></label><label>Pick 5 <select id=s5><option>a<option>b<option>c</select></label><label><input type=checkbox id=c0> Tick 0</label><label><input type=checkbox id=c1> Tick 1</label><label><input type=checkbox id=c2> Tick 2</label><label><input type=checkbox id=c3> Tick 3</label><label><input type=checkbox id=c4> Tick 4</label><label><input type=checkbox id=c5> Tick 5</label><button type=button onclick="document.title=[...document.querySelectorAll('input,select')].map(e=>e.type=='checkbox'?e.checked:e.value).join()">Send</button></form>"##

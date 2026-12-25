@@ -1,0 +1,71 @@
+/// A small Model Context Protocol server over stdio.
+namespace redcell
+
+priv const TOOLS: str = r##"{"tools":[
+{"name":"open","description":"Open a URL. Returns a snapshot.","inputSchema":{"type":"object","properties":{"url":{"type":"string"}},"required":["url"]}},
+{"name":"snapshot","description":"Text view of the page. Controls carry refs such as e3.","inputSchema":{"type":"object","properties":{}}},
+{"name":"click","description":"Click a ref (@e3) or CSS selector.","inputSchema":{"type":"object","properties":{"target":{"type":"string"}},"required":["target"]}},
+{"name":"fill","description":"Replace the text in a field.","inputSchema":{"type":"object","properties":{"target":{"type":"string"},"text":{"type":"string"}},"required":["target","text"]}},
+{"name":"evaluate","description":"Run JavaScript and return JSON.","inputSchema":{"type":"object","properties":{"expression":{"type":"string"}},"required":["expression"]}}
+]}"##
+
+priv fn mcp_tool(mut p: Page, name: str, args: std.json.Cursor) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    if name == "open" { p.goto(args.str_or("url", "") ?? "")?; return p.snapshot()? }
+    if name == "snapshot" { return p.snapshot()? }
+    if name == "click" { p.click(args.str_or("target", "") ?? "")?; return "ok" }
+    if name == "fill" { p.fill(args.str_or("target", "") ?? "", args.str_or("text", "") ?? "")?; return "ok" }
+    if name == "evaluate" { return p.evaluate(args.str_or("expression", "") ?? "")? }
+    fail Error.Script { why: "there is no tool called $name" }
+}
+
+/// Answers one JSON-RPC line, or returns "" for a notification.
+priv fn mcp_answer(mut p: Page, line: str) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+    try {
+        let c = std.json.Cursor.new(line)
+        let id = if c.get_field("id")? is .Some(v) { std.text.from_utf8_slice(v.raw()?)? } else { return "" }
+        let method = c.str_or("method", "")?
+        let head = "{\"jsonrpc\":\"2.0\",\"id\":$id,"
+        if method == "initialize" {
+            let v = c.field("params")?.str_or("protocolVersion", "2025-06-18")?
+            return "$head\"result\":{\"protocolVersion\":${quote(v)},\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"redcell\",\"version\":\"0.0.1\"}}}"
+        }
+        if method == "tools/list" { return "$head\"result\":${TOOLS.replace("\n", "")}}" }
+        if method == "ping" { return "$head\"result\":{}}" }
+        if method != "tools/call" { return "$head\"error\":{\"code\":-32601,\"message\":\"unknown method\"}}" }
+        let params = c.field("params")?
+        let name = params.str_or("name", "")?
+        let args = params.get_field("arguments")? ?? params
+        let r: Result<str, Error> = try { Result.Ok(mcp_tool(mut p, name, args)?) } catch { e => Result.Err(e) }
+        match move r {
+            .Ok(t) => "$head\"result\":{\"content\":[{\"type\":\"text\",\"text\":${quote(t)}}]}}",
+            .Err(e) => "$head\"result\":{\"isError\":true,\"content\":[{\"type\":\"text\",\"text\":${quote("$e")}}]}}",
+        }
+    } catch {
+        _ => "{\"jsonrpc\":\"2.0\",\"id\":null,\"error\":{\"code\":-32700,\"message\":\"bad request\"}}",
+    }
+}
+
+pub fn mcp_loop(mut p: Page)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { std.sys.IoError } {
+    let buf = std.bytes.Bytes.new()
+    let done: u64 = 0
+    loop {
+        let from = done
+        while done < buf.len() && buf.view_of()[done] != '\n' { done += 1 }
+        if done < buf.len() {
+            let line = std.text.from_utf8_slice(buf.view_of()[from..done]) catch { _ => "" }
+            done += 1
+            if line.trim().is_empty() { continue }
+            let reply = mcp_answer(mut p, line)
+            if reply.len() > 0 { std.sys.Stdio.write_out("$reply\n")? }
+        } else {
+            let rest = buf.view_of()[from..].to_vec()
+            buf.clear()
+            buf.push_bytes(rest)
+            done = 0
+            if std.sys.Stdio.read_in(mut buf)? == 0 { return }
+        }
+    }
+}
