@@ -7,9 +7,10 @@ priv const TOOLS: str = r##"{"tools":[
 {"name":"open","description":"Open a URL. Returns a snapshot.","inputSchema":{"type":"object","properties":{"url":{"type":"string"}},"required":["url"]}},
 {"name":"back","description":"Go back one page. Returns a snapshot.","inputSchema":{"type":"object","properties":{}}},
 {"name":"snapshot","description":"Text view of the page. Controls carry refs such as e3.","inputSchema":{"type":"object","properties":{}}},
-{"name":"click","description":"Click an element.","inputSchema":{"type":"object","properties":{"target":{"type":"string","description":"A ref such as e3, a CSS selector, role:button:Save, label:Email, placeholder:Search or text:Total"}},"required":["target"]}},
+{"name":"click","description":"Click an element. Dialogs are cancelled unless accept is true.","inputSchema":{"type":"object","properties":{"target":{"type":"string","description":"A ref such as e3, a CSS selector, role:button:Save, label:Email, placeholder:Search or text:Total"},"accept":{"type":"boolean"}},"required":["target"]}},
 {"name":"fill","description":"Replace the text in a field.","inputSchema":{"type":"object","properties":{"target":{"type":"string"},"text":{"type":"string"}},"required":["target","text"]}},
 {"name":"type","description":"Like fill, but one key at a time. Slower, for fields that react to each key.","inputSchema":{"type":"object","properties":{"target":{"type":"string"},"text":{"type":"string"}},"required":["target","text"]}},
+{"name":"press","description":"Press a key in the focused field, such as Enter, Tab, Escape or ArrowDown.","inputSchema":{"type":"object","properties":{"key":{"type":"string"},"accept":{"type":"boolean"}},"required":["key"]}},
 {"name":"select","description":"Pick an option in a dropdown by its label or value.","inputSchema":{"type":"object","properties":{"target":{"type":"string"},"option":{"type":"string"}},"required":["target","option"]}},
 {"name":"wait","description":"Wait until an element is visible, or hidden if gone is true.","inputSchema":{"type":"object","properties":{"target":{"type":"string"},"gone":{"type":"boolean"}},"required":["target"]}},
 {"name":"screenshot","description":"PNG of the visible page. Use snapshot unless you need to see the layout.","inputSchema":{"type":"object","properties":{}}},
@@ -26,6 +27,7 @@ priv fn arg(args: std.json.Cursor, tool: str, key: str) -> str fails { Error } {
 /// Runs one tool and returns its result as an MCP content item.
 priv fn mcp_tool(mut p: Page, name: str, args: std.json.Cursor) -> str
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    p.accept_dialogs = args.bool_or("accept", false) ?? false
     if name == "open" { p.goto(arg(args, name, "url")?)?; p.settle()?; return text_item(p.snapshot()?) }
     if name == "back" { p.go_back()?; p.settle()?; return text_item(p.snapshot()?) }
     if name == "snapshot" { return text_item(p.snapshot()?) }
@@ -34,6 +36,7 @@ priv fn mcp_tool(mut p: Page, name: str, args: std.json.Cursor) -> str
     if name == "fill" { p.fill(arg(args, name, "target")?, arg(args, name, "text")?)?; return text_item("ok") }
     if name == "click" { p.click(arg(args, name, "target")?)? }
     else if name == "type" { p.type_text(arg(args, name, "target")?, arg(args, name, "text")?)? }
+    else if name == "press" { p.press(arg(args, name, "key")?)? }
     else if name == "select" { p.select_option(arg(args, name, "target")?, arg(args, name, "option")?)? }
     else if name == "wait" { p.wait_for(arg(args, name, "target")?, !(args.bool_or("gone", false) ?? false))? }
     else { fail Error.Usage { why: "there is no tool called $name" } }
@@ -62,6 +65,7 @@ priv fn mcp_answer(mut p: Page, line: str) -> str
         let r: Result<str, Error> = try { Result.Ok(mcp_tool(mut p, name, args)?) } catch { e => Result.Err(e) }
         let more = ""
         for n in p.news() ?? [] { more.push(",${text_item(n)}") }
+        p.accept_dialogs = false
         match move r {
             .Ok(item) => "$head\"result\":{\"content\":[$item$more]}}",
             .Err(e) => "$head\"result\":{\"isError\":true,\"content\":[${text_item("$e")}$more]}}",

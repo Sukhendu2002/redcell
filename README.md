@@ -76,12 +76,13 @@ Chrome won't start with its sandbox on when it runs as root, which is common in 
 | `click` | Clicks an element |
 | `fill` | Replaces the text in a field |
 | `type` | Types into a field one key at a time |
+| `press` | Presses one key, such as Enter |
 | `select` | Picks an option in a dropdown |
 | `wait` | Waits for an element to appear or go away |
 | `screenshot` | Returns a PNG of the visible page |
 | `evaluate` | Runs JavaScript and returns JSON |
 
-Each action also tells the agent what changed: the new page's title and address, a dialog that was dismissed, or a new tab. It doesn't send a new snapshot unless asked, which saves tokens.
+Each action also tells the agent what changed: the new page's title and address, a dialog that was answered, or a new tab. Dialogs are cancelled unless the agent sets `accept` on a `click` or `press`. It doesn't send a new snapshot unless asked, which saves tokens.
 
 ### From Node.js
 
@@ -109,7 +110,7 @@ await page.close();
 
 - A page only handles events while a command is running, so a dialog or network rule can wait until the next command.
 - Clicks and `evaluate` are the only actions that work in cross-site iframes. Same-site iframes and shadow DOM can't be targeted yet.
-- An agent can't switch tabs or press single keys such as Enter yet.
+- An agent can't switch tabs yet.
 - There are no contexts, cookies, downloads, uploads or tracing yet.
 - Pages can detect the helper script (`window.__rc`).
 - On macOS, Chrome takes about 300 ms to report a crashed tab.

@@ -20,6 +20,7 @@ MCP client or Node.js
 
 ## Choices worth knowing
 
+- **A guard cleans up if Red Cell dies.** `Browser.launch` also starts a small shell that waits on a pipe from Red Cell. The pipe closes however Red Cell ends, even by a crash or `kill -9`, and then the shell closes Chrome and deletes the profile. MCP clients stop servers with a signal, so this runs in normal use.
 - **Each tab has its own connection**, so separate tasks can drive tabs at the same time. Opening many at once can overflow Chrome's connection queue. macOS resets those connections, so `dial` tries them again.
 - **Events are handled while a command waits.** `Page.pump` reads one message at a time and deals with dialogs, network rules and new iframes. Nothing is handled between commands.
 - **A click is checked twice.** The helper waits until the element is ready, then Chrome sends real mouse input. If something else moved under the pointer, the helper blocks the click before the page sees it, and Red Cell tries again.

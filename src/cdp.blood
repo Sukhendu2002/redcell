@@ -38,6 +38,7 @@ pub struct LaunchOptions {
 /// A running browser. Close it with `Browser.close`.
 pub struct Browser {
     priv child: std.sys.IoChild
+    priv guard: std.sys.IoChild
     priv url: str
     priv profile_dir: str
     priv timeout_ms: u64
@@ -69,8 +70,9 @@ pub struct Page {
     pub timeout_ms: u64
     priv routes: Vec<Route>
     priv children: Vec<Child>
-    /// Messages of the dialogs that were dismissed automatically.
+    /// Messages of the dialogs that were answered automatically, and whether that is with OK.
     pub dialogs: Vec<str>
+    pub accept_dialogs: bool
     /// Whether the page is loading, and whether its address changed since the last `news`.
     priv loading: bool
     priv moved: bool
@@ -112,6 +114,19 @@ priv fn spawn_browser(o: LaunchOptions) -> std.sys.IoChild needs { std.sys.Proce
     let opts = std.sys.SpawnOptions {
         stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true,
     }
+    std.sys.spawn_io(cmd, opts) catch { e => fail Error.Launch { why: "$e" } }
+}
+
+/// Starts a small shell that outlives this process and cleans up after it. Its input closes however
+/// this process ends, even by a crash or a signal, and then it kills the browser and its profile.
+priv fn spawn_guard(pid: u32, profile_dir: str) -> std.sys.IoChild needs { std.sys.Process } fails { Error } {
+    let cmd = std.sys.command("/bin/sh")
+    std.sys.arg(mut cmd, "-c")
+    std.sys.arg(mut cmd, "read _; kill -9 -- \"-$$1\"; for _ in 1 2 3 4 5; do rm -rf -- \"$$2\" && break; sleep 0.2; done")
+    std.sys.arg(mut cmd, "redcell-guard")
+    std.sys.arg(mut cmd, "$pid")
+    std.sys.arg(mut cmd, profile_dir)
+    let opts = std.sys.SpawnOptions { stdin: .Pipe, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true }
     std.sys.spawn_io(cmd, opts) catch { e => fail Error.Launch { why: "$e" } }
 }
 
@@ -164,11 +179,20 @@ pub fn Browser.launch(o: LaunchOptions) -> Browser
     let _ = (try std.sys.Fs.remove_tree(o.profile_dir)).ok()
     std.sys.Fs.make_dir_all(o.profile_dir) catch { e => fail Error.Launch { why: "$e" } }
     let child = spawn_browser(o)?
-    let found: Result<str, Error> = try { Result.Ok(wait_endpoint(o)?) } catch { e => Result.Err(e) }
-    match move found {
-        .Ok(url) => Browser { child, url, profile_dir: o.profile_dir.clone(), timeout_ms: o.timeout_ms },
+    let guarded: Result<std.sys.IoChild, Error> = try { Result.Ok(spawn_guard(child.pid(), o.profile_dir)?) } catch { e => Result.Err(e) }
+    let guard = match move guarded {
+        .Ok(g) => g,
         .Err(e) => {
             child.abort()
+            fail e
+        },
+    }
+    let found: Result<str, Error> = try { Result.Ok(wait_endpoint(o)?) } catch { e => Result.Err(e) }
+    match move found {
+        .Ok(url) => Browser { child, guard, url, profile_dir: o.profile_dir.clone(), timeout_ms: o.timeout_ms },
+        .Err(e) => {
+            child.abort()
+            guard.abort()
             fail e
         },
     }
@@ -182,8 +206,9 @@ pub fn Browser.endpoint(b: Browser) -> str { b.url.clone() }
 
 /// Stops the browser and deletes its temporary profile.
 pub fn Browser.close(move b: Browser) needs { std.sys.Process, std.sys.Fs } {
-    let Browser { child, url: _, profile_dir, timeout_ms: _ } = move b
+    let Browser { child, guard, url: _, profile_dir, timeout_ms: _ } = move b
     child.abort()
+    guard.abort()
     let _ = (try std.sys.Fs.remove_tree(profile_dir)).ok()
 }
 
@@ -193,7 +218,7 @@ pub fn Page.open(url: str, timeout_ms: u64) -> Page
     let ws = dial(url)?
     let p = Page {
         ws, target: "", session: "", next_id: 0, loaded: false, crashed: false, timeout_ms,
-        routes: [], children: [], dialogs: [], loading: false, moved: false, opened: [],
+        routes: [], children: [], dialogs: [], accept_dialogs: false, loading: false, moved: false, opened: [],
     }
     let ready: Result<(), Error> = try { Result.Ok(p.attach()?) } catch { e => Result.Err(e) }
     match move ready {
@@ -206,7 +231,7 @@ pub fn Page.open(url: str, timeout_ms: u64) -> Page
 }
 
 priv fn Page.drop_connection(move p: Page) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
-    let Page { ws, target: _, session: _, next_id: _, loaded: _, crashed: _, timeout_ms: _, routes: _, children: _, dialogs: _, loading: _, moved: _, opened: _ } = move p
+    let Page { ws, target: _, session: _, next_id: _, loaded: _, crashed: _, timeout_ms: _, routes: _, children: _, dialogs: _, accept_dialogs: _, loading: _, moved: _, opened: _ } = move p
     ws.abort()
 }
 
@@ -314,6 +339,9 @@ priv fn Page.on_event(mut p: Page, method: str, session: str, msg: str)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
     if method == "Page.loadEventFired" {
         if session == p.session { p.loaded = true }
+    } else if method == "Page.frameRequestedNavigation" {
+        // Loading starts a few milliseconds after this, which can be too late for `settle`.
+        if param(msg, "frameId", "") == p.target && param(msg, "disposition", "") == "currentTab" { p.loading = true }
     } else if method == "Page.frameStartedLoading" {
         if param(msg, "frameId", "") == p.target { p.loading = true }
     } else if method == "Page.frameStoppedLoading" {
@@ -326,7 +354,9 @@ priv fn Page.on_event(mut p: Page, method: str, session: str, msg: str)
         p.opened.push(param(msg, "url", ""))
     } else if method == "Page.javascriptDialogOpening" {
         p.dialogs.push(param(msg, "message", ""))
-        let _ = p.send_to(session, "Page.handleJavaScriptDialog", "{\"accept\":false}")?
+        // Saying OK to a prompt keeps the text it suggests.
+        let text = param(msg, "defaultPrompt", "")
+        let _ = p.send_to(session, "Page.handleJavaScriptDialog", "{\"accept\":${p.accept_dialogs},\"promptText\":${quote(text)}}")?
     } else if method == "Inspector.targetCrashed" {
         if session == p.session { p.crashed = true; fail Error.Transport { why: "the page crashed" } }
     } else if method == "Fetch.requestPaused" {
@@ -462,7 +492,9 @@ pub fn Page.news(mut p: Page) -> Vec<str>
         out.push(json_text(p.evaluate("'Now at \"'+document.title+'\" '+location.href")?)?)
     }
     if p.loading { out.push("The page is still loading.") }
-    for d in p.dialogs { out.push("Dismissed a dialog: $d") }
+    for d in p.dialogs {
+        out.push(if p.accept_dialogs { "Said OK to a dialog: $d" } else { "Cancelled a dialog: $d To say OK, repeat this with accept set to true." })
+    }
     for u in p.opened { out.push("The page opened $u in a new tab. Red Cell can't use other tabs yet, so open that address to see it.") }
     p.dialogs.clear()
     p.opened.clear()
@@ -600,7 +632,10 @@ pub fn Page.text_content(mut p: Page, target: str) -> str
 /// Controls carry a ref (`e3`) that `click`, `fill` and `text_content` accept as `@e3`.
 pub fn Page.snapshot(mut p: Page) -> str
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
-    json_text(p.evaluate("__rc.snap()")?)?
+    let text = json_text(p.evaluate("__rc.snap()")?)?
+    // The text starts with the title and address, so `news` needn't repeat them.
+    p.moved = false
+    text
 }
 
 /// The page's title.
@@ -643,6 +678,39 @@ pub fn Page.type_text(mut p: Page, target: str, text: str)
     }
     let last = p.next_id
     if last >= first { p.wait_batch(first, last)? }
+}
+
+priv fn first_byte(s: [u8]) -> u8 { s[0] }
+
+/// Presses one key in the focused element: a character, or a name such as `Enter`.
+pub fn Page.press(mut p: Page, key: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let names: Vec<(str, u32)> = [
+        ("Enter", 13), ("Tab", 9), ("Escape", 27), ("Backspace", 8), ("Delete", 46), ("ArrowLeft", 37), ("ArrowUp", 38),
+        ("ArrowRight", 39), ("ArrowDown", 40), ("Home", 36), ("End", 35), ("PageUp", 33), ("PageDown", 34),
+    ]
+    let code = key.clone()
+    let number: u32 = 0
+    let text = if key == "Enter" { "\r" } else { "" }
+    for (name, n) in names { if name == key { number = n } }
+    if number == 0 {
+        let chars: u64 = 0
+        for _ in key.chars() { chars += 1 }
+        if chars != 1 {
+            fail Error.Usage { why: "unknown key $key. Use one character, or Enter, Tab, Escape, Backspace, Delete, ArrowLeft, ArrowUp, ArrowRight, ArrowDown, Home, End, PageUp or PageDown" }
+        }
+        text = key.clone()
+        let up = std.text.ascii_upper_str(key)
+        let first = first_byte(up)
+        let letter = first >= 'A' && first <= 'Z'
+        let digit = first >= '0' && first <= '9'
+        if letter || digit || first == ' ' { number = first.to_u32() }
+        code = if letter { "Key$up" } else if digit { "Digit$up" } else if first == ' ' { "Space" } else { "" }
+    }
+    let q = "\"key\":${quote(key)},\"code\":\"$code\",\"windowsVirtualKeyCode\":$number"
+    let first = p.send("Input.dispatchKeyEvent", "{\"type\":\"${if text.is_empty() { "rawKeyDown" } else { "keyDown" }}\",\"text\":${quote(text)},$q}")?
+    let last = p.send("Input.dispatchKeyEvent", "{\"type\":\"keyUp\",$q}")?
+    p.wait_batch(first, last)?
 }
 
 /// Picks the option whose value or label is `value`.

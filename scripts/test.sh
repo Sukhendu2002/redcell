@@ -43,6 +43,7 @@ serve 8124 localhost
 cat "$out"
 [ "$(grep -c '^PASS' "$out")" -eq 8 ]
 node tests/mcp.mjs
+node tests/exit.mjs
 node tests/node.mjs
 node tests/react.mjs
 ./redcell bench 1 >/dev/null

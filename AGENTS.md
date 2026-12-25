@@ -15,7 +15,7 @@ For a bug, first write a test that fails because of it. If a check fails, fix th
 
 ## Traps
 
-- `assert` in Blood stops the test at once and skips `defer`, which leaves Chrome running. In browser tests, use `need`, `same` or `holds`.
+- `assert` in Blood stops the test at once and skips `defer`. In browser tests, use `need`, `same` or `holds`.
 - `./redcell features`, `tabs` and `crash` exit with 0 even when something failed. Read what they print.
 - An animation that is `pending` stands still for a few frames, so an unchanged position doesn't mean an element has stopped.
 - The user's own Chrome may be open. Only stop processes whose command line contains `/tmp/redcell`.

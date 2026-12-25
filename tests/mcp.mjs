@@ -6,16 +6,20 @@ import { createInterface } from 'node:readline';
 
 const pages = {
   '/': `<title>Home</title><a href=/slow>Slow page</a> <a href=/other target=_blank>Other tab</a>
-    <button onclick="confirm('Sure?')">Ask</button> <button onclick="history.pushState(0,'','/step2')">Next step</button>
+    <button onclick="answer=confirm('Sure?')">Ask</button> <button onclick="history.pushState(0,'','/step2')">Next step</button>
     <button onclick="this.textContent='Done'">Plain</button>
     <label>Size <select onchange="if(value==='Large')location='/large'"><option>Small<option>Large</select></label>
     <label>City <input oninput="hint.textContent=value.length+' letters'"></label><p id=hint></p>
     <button onclick="setTimeout(()=>later.hidden=false,200)">Reveal</button><p id=later hidden>Here now</p>`,
+  '/form': `<title>Form</title><form action=/sent><label>Word <input name=w></label></form><p id=keys></p>
+    <button onclick="this.textContent=prompt('Name?','Ada')">Rename</button><a href=/empty>Empty reply</a> <a href=/file>File</a> <a href="javascript:void 0">Script link</a><script>onkeydown=e=>keys.textContent+=[e.key,e.code,e.keyCode]+' '</script>`,
   '/slow': '<title>Slow</title><h1>Worth the wait</h1>',
   '/large': '<title>Large</title><h1>Large size</h1>',
   '/long': '<title>Long</title>' + '<p>line</p>'.repeat(2000),
 };
 const server = createServer((request, response) => {
+  if (request.url === '/empty') return response.writeHead(204).end();
+  if (request.url === '/file') return response.writeHead(200, { 'content-disposition': 'attachment' }).end('data');
   response.setHeader('content-type', 'text/html');
   setTimeout(() => response.end(pages[request.url] ?? '<title>Other</title>'), request.url === '/slow' ? 500 : 0);
 }).listen(0, '127.0.0.1');
@@ -51,7 +55,7 @@ const refuses = async (name, args, why) => {
 const about = await send('initialize', { protocolVersion: '2025-06-18' });
 assert.match(about.instructions, /role:button:Save/);
 const { tools } = await send('tools/list');
-assert.deepEqual(tools.map(t => t.name), ['open', 'back', 'snapshot', 'click', 'fill', 'type', 'select', 'wait', 'screenshot', 'evaluate']);
+assert.deepEqual(tools.map(t => t.name), ['open', 'back', 'snapshot', 'click', 'fill', 'type', 'press', 'select', 'wait', 'screenshot', 'evaluate']);
 
 // Nothing changed, so there is nothing to report.
 assert.match(await works('open', { url: home }), /# Home/);
@@ -69,7 +73,12 @@ assert.match(await works('back'), /# Home/);
 assert.equal(await works('click', { target: 'role:button:Next step' }), `ok\nNow at "Home" ${home}step2`);
 
 // Dialogs and new tabs are reported once.
-assert.equal(await works('click', { target: 'role:button:Ask' }), 'ok\nDismissed a dialog: Sure?');
+assert.equal(await works('click', { target: 'role:button:Ask' }), 'ok\nCancelled a dialog: Sure? To say OK, repeat this with accept set to true.');
+assert.equal(await works('evaluate', { expression: 'window.answer' }), 'false');
+assert.equal(await works('click', { target: 'role:button:Ask', accept: true }), 'ok\nSaid OK to a dialog: Sure?');
+assert.equal(await works('evaluate', { expression: 'window.answer' }), 'true');
+// Saying OK lasts for one action.
+assert.match(await works('click', { target: 'role:button:Ask' }), /Cancelled/);
 assert.match(await works('click', { target: 'text:Other tab' }), /opened .*\/other in a new tab/);
 assert.equal(await works('fill', { target: 'label:City', text: 'Oslo' }), 'ok');
 
@@ -80,6 +89,21 @@ assert.equal(await works('wait', { target: 'text:Here now' }), 'ok');
 await works('evaluate', { expression: "setTimeout(() => later.remove(), 100); 1" });
 assert.equal(await works('wait', { target: '#later', gone: true }), 'ok');
 assert.equal(await works('select', { target: 'label:Size', option: 'Large' }), `ok\nNow at "Large" ${home}large`);
+
+// The snapshot already shows the address, so it isn't repeated.
+assert.doesNotMatch(await works('open', { url: home + 'form' }), /Now at/);
+// Links that never open a page don't leave the agent waiting.
+for (const link of ['Empty reply', 'File', 'Script link']) {
+  const before = performance.now();
+  assert.equal(await works('click', { target: 'text:' + link }), 'ok', link);
+  assert.ok(performance.now() - before < 2000, `${link} is quick`);
+}
+await works('click', { target: 'role:button:Rename', accept: true });
+assert.match(await works('snapshot'), /button Ada/);
+await works('fill', { target: 'label:Word', text: 'plum' });
+for (const key of ['Escape', 'ArrowLeft', 'x']) assert.equal(await works('press', { key }), 'ok');
+assert.match(await works('snapshot'), /= pluxm\nEscape,Escape,27 ArrowLeft,ArrowLeft,37 x,KeyX,88/);
+assert.equal(await works('press', { key: 'Enter' }), `ok\nNow at "Other" ${home}sent?w=pluxm`);
 
 const { first } = await tool('screenshot');
 assert.equal(first.type, 'image');
@@ -94,6 +118,7 @@ const start = performance.now();
 await refuses('click', {}, /click needs "target"/);
 await refuses('select', { target: 'select' }, /select needs "option"/);
 await refuses('fill', { target: '#x' }, /fill needs "text"/);
+await refuses('press', { key: 'Return' }, /unknown key Return.*Enter/);
 await refuses('fly', {}, /no tool called fly/);
 await refuses('click', { target: 'e999' }, /take a new snapshot/);
 assert.ok(performance.now() - start < 2000, 'bad arguments fail at once');
