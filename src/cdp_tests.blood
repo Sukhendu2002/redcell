@@ -44,6 +44,12 @@ test "clicks, and explains every refusal" {
         p.click("button")?
         assert p.evaluate("window.at")? == "\"none\""
 
+        // An animation that has only just been asked to start stands still for a few frames.
+        for _ in 0..10u64 {
+            let early = "(document.querySelector('div').animate([{transform:'translateX(300px)'},{transform:'none'}],200),__rc.act('button',1,5000)).then(p=>p.x>200)"
+            assert p.evaluate(early)? == "false"
+        }
+
         p.goto("data:text/html,<title>Form</title><h1>Sign in</h1><label>Email <input id=m></label><input type=password value=hunter2 aria-label=Secret><p hidden>no</p><a href='data:text/html,<title>next</title>'>Help</a>")?
         let s = p.snapshot()?
         assert s.contains("# Sign in\n") && s.contains("e1 textbox Email") && s.contains("Secret = ***")
