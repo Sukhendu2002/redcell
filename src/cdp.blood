@@ -221,6 +221,8 @@ priv fn was_reset(kind: std.sys.IoKind) -> bool {
     match kind {
         std.sys.IoKind.Other { code } => code == std.os.ECONNRESET,
         std.sys.IoKind.BrokenPipe => true,
+        // macOS says this when a new connection is reset before its options are set.
+        std.sys.IoKind.Invalid => true,
         _ => false,
     }
 }
