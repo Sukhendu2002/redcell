@@ -6,7 +6,7 @@ pub fn main() -> u8
     needs { std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio }
     fails { std.sys.IoError } {
     let a = std.os.args()
-    provide { std.sys.TlsRoots.Empty, http.LiteralLookup, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { std.tasks.Tasks = std.tasks.PoolTasks } {
         let out = run(a) catch { e => { std.sys.Stdio.eprintln("redcell: $e"); return 1 } }
         std.sys.Stdio.write_out(out)?
     }
@@ -18,7 +18,7 @@ priv fn num(a: Vec<str>, i: u64, fallback: u64) -> u64 {
 }
 
 priv fn run(a: Vec<str>) -> str
-    needs { std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks }
+    needs { std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio, std.tasks.Tasks }
     fails { Error } {
     let exe = std.sys.Env.var("REDCELL_CHROME") ?? "/usr/bin/google-chrome"
     let sandbox = (std.sys.Env.var("REDCELL_NO_SANDBOX") ?? "") != "1"

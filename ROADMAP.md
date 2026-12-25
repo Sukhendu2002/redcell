@@ -6,7 +6,10 @@ This is the order we plan to work in, not a promise. There are no dates. What wo
 
 ## Next: real work for agents
 
+Done so far: pages keep running between commands, so a dialog or an iframe is handled as soon as it appears.
+
 - **Tabs.** List, switch and close tabs, including ones a page opens.
+- **Separate sessions.** Keep cookies and logins apart in one browser.
 - **Stay logged in.** Save cookies and site storage, and load them again later.
 - **Limits.** Let the person running an agent choose which sites it can open, and turn off `evaluate`.
 - **Recovery.** Carry on with a new tab or browser after a crash, and tell the agent.
@@ -17,13 +20,13 @@ This is the order we plan to work in, not a promise. There are no dates. What wo
 - Ready-made downloads for macOS and Linux, so you don't need Blood or Clang.
 - An npm package for the Node.js client.
 - Find Chrome without setting `REDCELL_CHROME`.
+- Tested on more systems: Docker and Linux arm64 first, then Windows.
 
 ## Later: closer to Playwright
 
 The goal is that common Playwright scripts need few or no changes.
 
-- Locators, and checks that wait
-- Separate contexts, so sessions don't share cookies
+- Locators that can be chained, and checks that wait
 - Uploads and downloads
 - More control over network requests
 - Traces for finding out why a run failed

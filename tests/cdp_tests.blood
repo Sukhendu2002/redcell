@@ -12,7 +12,7 @@ priv fn same(got: str, want: str) fails { Error } { need(got == want, "got $got,
 priv fn holds(got: str, part: str) fails { Error } { need(got.contains(part), "$part isn't in: $got")? }
 
 priv fn drive()
-    needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
+    needs { std.sys.Process, std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random }
     fails { Error } {
     let exe = std.sys.Env.var("REDCELL_CHROME") ?? "/usr/bin/google-chrome"
     let b = Browser.launch(LaunchOptions { executable: exe, profile_dir: "/tmp/redcell-test", timeout_ms: 10_000 })?
@@ -63,7 +63,7 @@ priv fn drive()
 test "clicks, and explains every refusal" {
     provide {
         std.sys.SystemProcess, std.sys.SystemFs, std.sys.SystemEnv, std.sys.Net.Live, std.sys.Poll.Live,
-        std.sys.Clock.Live, std.sys.Random.Live, std.sys.TlsRoots.Empty, http.LiteralLookup,
+        std.sys.Clock.Live, std.sys.Random.Live,
     } {
         let result = why(try drive())
         assert result == "no error"

@@ -22,7 +22,7 @@ MCP client or Node.js
 
 - **A guard cleans up if Red Cell dies.** `Browser.launch` also starts a small shell that waits on a pipe from Red Cell. The pipe closes however Red Cell ends, even by a crash or `kill -9`, and then the shell closes Chrome and deletes the profile. MCP clients stop servers with a signal, so this runs in normal use.
 - **Each tab has its own connection**, so separate tasks can drive tabs at the same time. Opening many at once can overflow Chrome's connection queue. macOS resets those connections, so `dial` tries them again.
-- **Events are handled while a command waits.** `Page.pump` reads one message at a time and deals with dialogs, network rules and new iframes. Nothing is handled between commands.
+- **Events are handled while a command waits.** `Page.pump` reads one message at a time and deals with dialogs, network rules and new iframes. Between commands, `Page.idle_until_input` sleeps until either standard input or the browser has something to read, so a dialog never holds a page up. That's why `dial_once` makes the connection by hand: `http.WsConn.connect` doesn't give out its socket.
 - **A click is checked twice.** The helper waits until the element is ready, then Chrome sends real mouse input. If something else moved under the pointer, the helper blocks the click before the page sees it, and Red Cell tries again.
 - **Actions report what they caused.** Chrome announces a new page before it answers the next command, so `Page.settle` sends one, waits for any page that is loading, and `Page.news` says what changed.
 - **Cross-site iframes are separate targets** in Chrome, so each has its own session. New iframes are only paused while loading if the tab has network rules, because pausing slows every page load.

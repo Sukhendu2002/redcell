@@ -41,7 +41,9 @@ const pages = {
   '/covered': () => `<title>Covered</title><script>document.write('<iframe src="'+location.search.slice(1)+'leaf" style="position:absolute;left:0;top:0"></iframe>')</script>
     <div id=cover onpointerdown="document.title='hit'" style="position:absolute;left:0;top:0;width:900px;height:600px"></div>`,
 };
+const asked = [];
 const handle = (request, response) => {
+  asked.push(request.url);
   if (request.url === '/empty') return response.writeHead(204).end();
   if (request.url === '/never') return;
   if (request.url === '/file') return response.writeHead(200, { 'content-disposition': 'attachment' }).end('data');
@@ -149,6 +151,18 @@ assert.equal(Buffer.from(first.data, 'base64').subarray(1, 4).toString(), 'PNG')
 
 // Evaluate returns JSON alone, with anything else in a second item.
 assert.equal((await tool('evaluate', { expression: '[1, 2]' })).first.text, '[1,2]');
+
+// The page keeps running between commands: a dialog is answered at once, and reported with the next command.
+await works('open', { url: home + 'form' });
+await works('evaluate', { expression: "setTimeout(() => { const ok = confirm('Late?'); fetch('/after-dialog?' + ok) }, 100); 1" });
+await new Promise(done => setTimeout(done, 1000));
+assert.ok(asked.includes('/after-dialog?false'), 'the page went on without a command');
+assert.match(await works('snapshot'), /Cancelled a dialog: Late\?/);
+// A page that never stops asking doesn't bury the agent.
+await works('evaluate', { expression: "window.asking = setInterval(() => confirm('Again?'), 5); 1" });
+await new Promise(done => setTimeout(done, 1000));
+const flood = (await works('evaluate', { expression: 'clearInterval(asking)' })).split('Again?').length - 1;
+assert.ok(flood > 5 && flood <= 20, `${flood} dialogs reported`);
 
 // A long page comes in parts, and any part can be read.
 const start1 = await works('open', { url: home + 'long' });

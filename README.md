@@ -108,7 +108,7 @@ await page.close();
 
 ## Known limits
 
-- A page only handles events while a command is running, so a dialog or network rule can wait until the next command.
+- From an agent or Node.js, pages keep running between commands. A Blood program that drives a page itself has to call `Page.idle` for that.
 - Snapshot refs are the only targets that reach into iframes and shadow DOM. The other kinds search the main page.
 - An element inside an iframe that is scaled or rotated with CSS can't be clicked.
 - Some sites block automated browsers or ask for proof that you're human. Red Cell doesn't try to get around that.

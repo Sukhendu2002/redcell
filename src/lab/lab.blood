@@ -123,7 +123,7 @@ priv fn case_names() -> Vec<str> {
 
 /// Runs every speed case `n` times on one page and returns one JSON line of times in ms.
 pub fn lab_bench(b: Browser, n: u64) -> str
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { Error } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
     let p = Page.open(b.endpoint(), 10_000)?
     defer p.close()
     let out = "{"
@@ -145,7 +145,7 @@ pub fn lab_bench(b: Browser, n: u64) -> str
 
 /// One line per feature check. `site` and `other` serve the same files from different sites.
 pub fn lab_features(b: Browser, site: str, other: str) -> str
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { Error } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
     let out = ""
     let names = ["cross-site iframe", "block requests", "answer requests", "dialogs", "60 MB reply", "reload during click", "popup", "answer an iframe"]
     for i in 0..names.len() {
@@ -204,7 +204,7 @@ priv fn feature(mut p: Page, i: u64, site: str, other: str)
 }
 
 priv fn tab_job(url: str, rounds: u64) -> str
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
     let r: Result<(), Error> = try {
         let p = Page.open(url, 60_000)?
         defer p.close()
@@ -225,7 +225,7 @@ priv fn tab_job(url: str, rounds: u64) -> str
 
 /// Drives `n` tabs at once and returns how many failed, with the first error.
 pub fn lab_tabs(b: Browser, n: u64, rounds: u64) -> str
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.tasks.Tasks } {
     let t = std.sys.Clock.now()
     let url = b.endpoint()
     // `fork` gives up its thread while it waits on the network. `par_map` doesn't overlap waits.
@@ -243,7 +243,7 @@ pub fn lab_tabs(b: Browser, n: u64, rounds: u64) -> str
 
 /// Runs mixed work for `n` rounds, reporting this process's memory as it goes.
 pub fn lab_soak(b: Browser, n: u64) -> str
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.sys.Fs } fails { Error } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs } fails { Error } {
     let out = ""
     let p = Page.open(b.endpoint(), 10_000)?
     defer p.close()
@@ -271,7 +271,7 @@ pub fn lab_soak(b: Browser, n: u64) -> str
 
 /// Kills the browser in the middle of a command and reports the error and how fast it came.
 pub fn lab_crash(b: Browser) -> str
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup, std.sys.Process } fails { Error } {
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Process } fails { Error } {
     let out = ""
     for how in ["tab", "browser"] {
         let p = Page.open(b.endpoint(), 10_000)?

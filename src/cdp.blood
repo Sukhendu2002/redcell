@@ -71,6 +71,7 @@ priv struct Frame {
 /// One tab, with its own connection, so tabs can be driven from separate tasks.
 pub struct Page {
     priv ws: http.WsConn
+    priv ready: std.sys.Poller
     priv target: str
     priv session: str
     priv next_id: u64
@@ -154,35 +155,72 @@ priv fn wait_endpoint(o: LaunchOptions) -> str needs { std.sys.Fs, std.sys.Clock
     fail Error.Timeout { what: "waiting for the browser to start. As root or in a container, Chrome may need REDCELL_NO_SANDBOX=1" }
 }
 
-priv fn dial(url: str) -> http.WsConn
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup }
-    fails { Error } {
-    let cfg = http.WsDialConfig {
-        allow_insecure: true,
-        allow_private_ips: true,
-        client: http.WsClientConfig { max_frame_bytes: 268_435_456, max_message_bytes: 268_435_456 },
-    }
+/// A connection to the browser, and a queue that says when it has something to read.
+priv struct Link {
+    ws: http.WsConn
+    ready: std.sys.Poller
+}
+
+priv fn dial(url: str) -> Link needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    // The browser's address always looks like ws://127.0.0.1:PORT/PATH.
+    let rest = url.replace("ws://", "")
+    let slash = rest.find("/") catch { _ => fail Error.Transport { why: "bad browser address $url" } }
+    let host = rest[..slash].clone()
+    let path = rest[slash..].clone()
+    let addr = std.sys.SocketAddr.parse(host) catch { _ => fail Error.Transport { why: "bad browser address $url" } }
     // Many tabs opening at once overflow Chrome's listen queue. Linux retries those connections by
     // itself, but macOS resets them, so they are dialled again here.
     let deadline = std.sys.Clock.now() + 5_000_000_000
     loop {
-        return http.WsConn.connect(url, [], .None, cfg) catch {
-            e => {
-                if !was_reset(e) || std.sys.Clock.now() >= deadline { fail Error.Transport { why: "$e" } }
+        return dial_once(addr, host, path) catch {
+            std.sys.IoError { kind, path: _ } => {
+                if !was_reset(kind) || std.sys.Clock.now() >= deadline { fail Error.Transport { why: "$kind" } }
                 std.time.sleep(std.time.millis(5))
                 continue
             },
+            http.WsConnError.Transport(http.FetchError.Network { err }) => {
+                if !was_reset(err.kind) || std.sys.Clock.now() >= deadline { fail Error.Transport { why: "$err" } }
+                std.time.sleep(std.time.millis(5))
+                continue
+            },
+            http.WsConnError.Transport(e) => fail Error.Transport { why: "$e" },
+            http.WsConnError.Protocol(e) => fail Error.Transport { why: "$e" },
         }
     }
 }
 
-priv fn was_reset(e: http.WsConnError) -> bool {
-    match e {
-        http.WsConnError.Transport(http.FetchError.Network { err }) => match err.kind {
-            std.sys.IoKind.Other { code } => code == std.os.ECONNRESET,
-            std.sys.IoKind.BrokenPipe => true,
-            _ => false,
-        },
+/// Connects by hand because `http.WsConn.connect` doesn't give out its socket to wait on.
+priv fn dial_once(addr: std.sys.SocketAddr, host: str, path: str) -> Link
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, http.WsConnError } {
+    let nonce: [u8; 16] = [0; 16]
+    let random = std.sys.Random.bytes(16) catch { e => fail std.sys.io_of(e.code, "random") }
+    for i in 0..16 { nonce[i] = random[i] }
+    let limits = http.WsClientConfig { max_frame_bytes: 268_435_456, max_message_bytes: 268_435_456 }
+    let client = http.WsClient.connect(host, path, nonce, [], .None, limits) catch { e => fail http.WsConnError.Protocol(e) }
+    let ready = std.sys.Poll.open()?
+    errdefer close_queue(mut ready)
+    let fd = std.sys.Net.connect(addr, .Some(std.os.Timespec { sec: 5, nsec: 0 }))?
+    let watched = try std.sys.Poll.register_fd(mut ready, fd.borrow(), std.sys.Token { raw: BROWSER }, std.sys.Interest.of(.Readable))
+    if watched is .Err(e) {
+        std.sys.Net.close_quiet(move fd)
+        fail e
+    }
+    let ws = http.WsConn.from_socket(http.Socket.from_fd(move fd)?, move client, std.sys.Clock.now() + 5_000_000_000)?
+    Link { ws, ready }
+}
+
+/// How many dialogs, tabs and downloads to report at once. A page can make them endlessly.
+priv const MAX_NEWS: u64 = 20
+
+priv const BROWSER: u64 = 1
+priv const INPUT: u64 = 2
+
+priv fn close_queue(mut q: std.sys.Poller) needs { std.sys.Poll } { let _ = (try std.sys.Poll.close(mut q)).ok() }
+
+priv fn was_reset(kind: std.sys.IoKind) -> bool {
+    match kind {
+        std.sys.IoKind.Other { code } => code == std.os.ECONNRESET,
+        std.sys.IoKind.BrokenPipe => true,
         _ => false,
     }
 }
@@ -231,10 +269,10 @@ pub fn Browser.close(move b: Browser) needs { std.sys.Process, std.sys.Fs } {
 
 /// Opens a new tab in the browser at `url`.
 pub fn Page.open(url: str, timeout_ms: u64) -> Page
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { Error } {
-    let ws = dial(url)?
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let Link { ws, ready } = dial(url)?
     let p = Page {
-        ws, target: "", session: "", next_id: 0, loaded: false, crashed: false, timeout_ms,
+        ws, ready, target: "", session: "", next_id: 0, loaded: false, crashed: false, timeout_ms,
         routes: [], children: [], frames: [], acted: Frame { session: "", id: "" }, dialogs: [], accept_dialogs: false, loading: false, moved: false, notes: [],
     }
     let ready: Result<(), Error> = try { Result.Ok(p.attach()?) } catch { e => Result.Err(e) }
@@ -248,8 +286,9 @@ pub fn Page.open(url: str, timeout_ms: u64) -> Page
 }
 
 priv fn Page.drop_connection(move p: Page) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
-    let Page { ws, target: _, session: _, next_id: _, loaded: _, crashed: _, timeout_ms: _, routes: _, children: _, frames: _, acted: _, dialogs: _, accept_dialogs: _, loading: _, moved: _, notes: _ } = move p
+    let Page { ws, ready, target: _, session: _, next_id: _, loaded: _, crashed: _, timeout_ms: _, routes: _, children: _, frames: _, acted: _, dialogs: _, accept_dialogs: _, loading: _, moved: _, notes: _ } = move p
     ws.abort()
+    close_queue(mut ready)
 }
 
 /// Closes the tab.
@@ -308,7 +347,10 @@ priv fn Page.send_to(mut p: Page, session: str, method: str, params: str) -> u64
     if session.len() > 0 { msg.push(",\"sessionId\":\"$session\"") }
     msg.push("}")
     let deadline = std.sys.Clock.now() + p.timeout_ms * 1_000_000
-    p.ws.send_text(msg, deadline) catch { e => fail Error.Transport { why: "$e" } }
+    p.ws.send_text(msg, deadline) catch {
+        http.WsConnError.Protocol(http.WsError.InvalidState) => fail Error.Transport { why: "the browser has closed" },
+        e => fail Error.Transport { why: "$e" },
+    }
     id
 }
 
@@ -380,11 +422,11 @@ priv fn Page.on_event(mut p: Page, method: str, session: str, msg: str)
     } else if method == "Page.frameNavigated" {
         if param(msg, "frame", "id") == p.target { p.moved = true; p.frames.clear() }
     } else if method == "Page.windowOpen" {
-        p.notes.push("The page opened ${param(msg, "url", "")} in a new tab. Red Cell can't use other tabs yet, so open that address to see it.")
+        if p.notes.len() < MAX_NEWS { p.notes.push("The page opened ${param(msg, "url", "")} in a new tab. Red Cell can't use other tabs yet, so open that address to see it.") }
     } else if method == "Page.downloadWillBegin" {
-        p.notes.push("Blocked a download: ${param(msg, "suggestedFilename", "")} from ${param(msg, "url", "")} Red Cell can't download files yet.")
+        if p.notes.len() < MAX_NEWS { p.notes.push("Blocked a download: ${param(msg, "suggestedFilename", "")} from ${param(msg, "url", "")} Red Cell can't download files yet.") }
     } else if method == "Page.javascriptDialogOpening" {
-        p.dialogs.push(param(msg, "message", ""))
+        if p.dialogs.len() < MAX_NEWS { p.dialogs.push(param(msg, "message", "")) }
         // Saying OK to a prompt keeps the text it suggests.
         let text = param(msg, "defaultPrompt", "")
         let _ = p.send_to(session, "Page.handleJavaScriptDialog", "{\"accept\":${p.accept_dialogs},\"promptText\":${quote(text)}}")?
@@ -479,6 +521,34 @@ pub fn Page.idle(mut p: Page, ms: u64)
             _ => ?,
         }
     }
+}
+
+/// Lets `idle_until_input` watch standard input. Returns false if the system can't.
+pub fn Page.watch_input(mut p: Page) -> bool needs { std.sys.Poll, std.sys.Fs } {
+    // A plain file never waits, and macOS doesn't report its end.
+    if std.sys.Stdio.stdin_stat() is .Some(st) { if st.kind is std.sys.FileKind.File { return false } }
+    (try std.sys.Poll.register(mut p.ready, 0, std.sys.Token { raw: INPUT }, std.sys.Interest.of(.Readable))) is .Ok(_)
+}
+
+/// Handles events until standard input has something to read or has ended. Uses no processor time
+/// while nothing happens. Fails if the browser or the page is gone.
+pub fn Page.idle_until_input(mut p: Page)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let events: Vec<std.sys.PollEvent> = []
+    loop {
+        // One read can bring several messages, and the ones already read don't wake the queue.
+        p.drain(0)?
+        let _ = std.sys.Poll.wait(mut p.ready, mut events, .None) catch { e => fail Error.Transport { why: "$e" } }
+        for e in events { if e.token.raw == INPUT { return } }
+        if events.len() > 0 { p.drain(1)? }
+    }
+}
+
+/// Handles the events that are already here, and those that come within `ms` milliseconds.
+priv fn Page.drain(mut p: Page, ms: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let deadline = std.sys.Clock.now() + ms * 1_000_000
+    loop { let _ = p.pump(deadline, "events") catch { Error.Timeout { .. } => return, _ => ? } }
 }
 
 /// Waits for the replies to commands `first..=last`, all of which must succeed.
