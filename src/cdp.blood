@@ -122,7 +122,8 @@ priv fn spawn_browser(o: LaunchOptions) -> std.sys.IoChild needs { std.sys.Proce
 priv fn spawn_guard(pid: u32, profile_dir: str) -> std.sys.IoChild needs { std.sys.Process } fails { Error } {
     let cmd = std.sys.command("/bin/sh")
     std.sys.arg(mut cmd, "-c")
-    std.sys.arg(mut cmd, "read _; kill -9 -- \"-$$1\"; for _ in 1 2 3 4 5; do rm -rf -- \"$$2\" && break; sleep 0.2; done")
+    // Written as `-s KILL` because dash, which is sh on Debian and Ubuntu, can't read `-9 --`.
+    std.sys.arg(mut cmd, "read _; kill -s KILL -- \"-$$1\"; for _ in 1 2 3 4 5; do rm -rf -- \"$$2\" && break; sleep 0.2; done")
     std.sys.arg(mut cmd, "redcell-guard")
     std.sys.arg(mut cmd, "$pid")
     std.sys.arg(mut cmd, profile_dir)
