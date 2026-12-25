@@ -1,0 +1,58 @@
+# Contributing
+
+Thanks for helping with Red Cell. For anything bigger than a small fix, please open an issue first so we can agree on the approach.
+
+## Set up
+
+Follow the [quick start](README.md#quick-start). To run the tests you also need Node.js 20 or newer, Python 3 and curl.
+
+New to Blood? Run `blood guide` and `blood guide language`. `blood guide traps` lists common mistakes.
+
+## Test your change
+
+```sh
+./scripts/test.sh
+```
+
+It builds Red Cell and runs every check in about 30 seconds, using a separate Chrome with its own temporary profile. Ports 8123 and 8124 must be free. If Chrome isn't in the usual place, set `REDCELL_CHROME`.
+
+While you work, these are quicker (the first needs `REDCELL_CHROME` set):
+
+```sh
+blood test       # browser tests in src/cdp_tests.blood
+blood check      # types and ownership only
+```
+
+If you change speed, tabs or connections, run these before and after:
+
+```sh
+./redcell bench 10     # speed cases, in ms
+./redcell tabs 25 4    # 25 tabs at once, 4 rounds each
+./redcell soak 500     # a long run; prints memory use on Linux only
+./redcell crash        # crashes a tab, then kills the browser
+```
+
+`tabs` and `crash` always exit successfully, so read what they print.
+
+## Where things go
+
+| To change | Edit |
+|---|---|
+| Browser actions, such as click and fill | `src/cdp.blood` |
+| Finding elements, waiting and snapshots | `src/helper.js`, then run `python3 scripts/build-helper.py` |
+| MCP tools | `src/mcp.blood` |
+| Commands | `src/main.blood` |
+| Feature and speed checks | `src/lab/` |
+| The Node.js client | `node/client.mjs` |
+
+Never edit `src/helper.blood` by hand. It is generated from `src/helper.js`, and both files should be in your commit.
+
+## Pull requests
+
+- Keep each pull request to one change.
+- Add a test that fails without your fix.
+- Don't weaken or remove a check to make it pass.
+- Say which system and Chrome version you tested on.
+- Don't copy code from other projects unless its licence allows it. If you do, add it to `THIRD-PARTY-NOTICES.md`.
+
+Your contribution is released under the project's [MIT licence](LICENSE).

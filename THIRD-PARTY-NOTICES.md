@@ -4,7 +4,7 @@ Red Cell includes the following third-party code.
 
 ## React 18.3.1
 
-`site/react.production.min.js` and `site/react-dom.production.min.js`, used only for testing, come from [React](https://github.com/facebook/react).
+`tests/site/react.production.min.js` and `tests/site/react-dom.production.min.js`, used only for testing, come from [React](https://github.com/facebook/react).
 
 ```text
 MIT License

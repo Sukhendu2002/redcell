@@ -1,0 +1,29 @@
+name: Test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install Blood
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/install.sh" https://github.com/anomalyco/blood/raw/v0.0.22/tools/install/install.sh
+          sh "$RUNNER_TEMP/install.sh" --version 0.0.22
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - name: Check that helper.blood is up to date
+        run: python3 scripts/build-helper.py && git diff --exit-code src/helper.blood
+      - name: Test
+        run: ./scripts/test.sh

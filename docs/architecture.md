@@ -1,0 +1,27 @@
+# How Red Cell works
+
+```text
+MCP client or Node.js
+        |  JSON-RPC over stdio
+    mcp.blood
+        |
+    cdp.blood  ---- DevTools Protocol over a WebSocket ---->  Chrome
+                                                                |
+                                                            helper.js, in every page
+```
+
+## The parts
+
+- **`src/main.blood`** reads the command, starts one Chrome with a temporary profile in `/tmp/redcell-*`, and removes both when it finishes.
+- **`src/cdp.blood`** has the two main types. `Browser` starts and stops Chrome. `Page` is one tab and holds every action.
+- **`src/helper.js`** is added to every page. It finds elements, waits until they're ready and builds snapshots. `src/helper.blood` is the generated copy that gets compiled in.
+- **`src/mcp.blood`** turns MCP tool calls into `Page` actions.
+- **`src/lab/`** holds the feature, speed and stress checks.
+
+## Choices worth knowing
+
+- **Each tab has its own connection**, so separate tasks can drive tabs at the same time. Opening many at once can overflow Chrome's connection queue. macOS resets those connections, so `dial` tries them again.
+- **Events are handled while a command waits.** `Page.pump` reads one message at a time and deals with dialogs, network rules and new iframes. Nothing is handled between commands.
+- **A click is checked twice.** The helper waits until the element is ready, then Chrome sends real mouse input. If something else moved under the pointer, the helper blocks the click before the page sees it, and Red Cell tries again.
+- **Cross-site iframes are separate targets** in Chrome, so each has its own session. New iframes are only paused while loading if the tab has network rules, because pausing slows every page load.
+- **Tabs run in parallel with `fork`**, not `par_map`, which runs only as many network waits at once as there are CPU cores.

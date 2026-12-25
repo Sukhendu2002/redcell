@@ -1,39 +1,83 @@
 # Red Cell
 
-Browser automation for AI agents, written in [Blood](https://github.com/anomalyco/blood). Red Cell drives Chrome over the DevTools Protocol, with auto-waiting clicks and fills, compact page snapshots and a built-in MCP server.
+Browser automation for AI agents, written in [Blood](https://github.com/anomalyco/blood).
 
-**Status: early and experimental.** Blood is pre-alpha, and Red Cell's API will change.
+Red Cell drives Chrome over the DevTools Protocol. It has a built-in MCP server, so an agent can open pages, read them as short text snapshots, click and type.
 
-> **Warning:** Chrome currently starts with `--no-sandbox`. Only open pages you trust.
+> **Early and experimental.** Blood is pre-alpha and Red Cell's API will change.
+>
+> **Only open pages you trust.** Chrome currently starts with `--no-sandbox`.
 
-## Requirements
+- [Features](#features)
+- [Quick start](#quick-start)
+- [Use it](#use-it)
+- [Known limits](#known-limits)
+- [Project layout](#project-layout)
+- [Contributing](#contributing)
 
-- Blood 0.0.22
-- Clang 16 or newer (Xcode Command Line Tools on macOS)
+## Features
+
+- **Waits for you.** Clicks and fills wait until an element is visible, enabled, still and uncovered.
+- **Clear errors.** A failed action says why: not found, disabled, covered or still moving.
+- **Short snapshots.** A page becomes one line per heading, control or piece of text, with refs such as `@e3` to act on.
+- **Network rules, dialogs and popups**, and clicks inside cross-site iframes, from the Blood API.
+- **One small program.** About 2 MB, plus your own Chrome.
+
+## Quick start
+
+You need:
+
+- macOS on Apple Silicon, or Linux on x86-64
+- [Blood](https://github.com/anomalyco/blood). `package.blood` pins version 0.0.22, which Blood downloads if you don't have it
+- Clang 16 or newer (on macOS, run `xcode-select --install`)
 - Google Chrome or Chromium
-- Node.js, only for the Node client
 
-Tested with Chrome 159 on macOS 27 (Apple Silicon) and Linux x86-64. Windows, Intel Macs and Linux arm64 are untested.
-
-## Build
+From the project folder:
 
 ```sh
-export BLOOD_TOOLCHAIN=0.0.22
-# macOS. On Linux, use the path to your Chrome, such as /usr/bin/google-chrome.
-export REDCELL_CHROME="/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
-
 blood pkg fetch
 blood build redcell.main -o ./redcell
 ```
 
+Then tell Red Cell where Chrome is:
+
+```sh
+# macOS
+export REDCELL_CHROME="/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+# Linux
+export REDCELL_CHROME=/usr/bin/google-chrome
+```
+
 ## Use it
 
-`./redcell mcp` is an MCP server over stdio with five tools: `open`, `snapshot`, `click`, `fill` and `evaluate`. Set `REDCELL_CHROME` in your MCP client's environment for it.
+### From an AI agent
 
-From Node.js:
+`redcell mcp` is an MCP server over stdio. Add it to your MCP client's settings, using full paths:
+
+```json
+{
+  "mcpServers": {
+    "redcell": {
+      "command": "/path/to/redcell",
+      "args": ["mcp"],
+      "env": { "REDCELL_CHROME": "/path/to/chrome" }
+    }
+  }
+}
+```
+
+| Tool | What it does |
+|---|---|
+| `open` | Opens a URL and returns a snapshot |
+| `snapshot` | Returns the page as short text |
+| `click` | Clicks an element |
+| `fill` | Replaces the text in a field |
+| `evaluate` | Runs JavaScript and returns JSON |
+
+### From Node.js
 
 ```js
-import { connect } from './node-client.mjs';
+import { connect } from './node/client.mjs';
 
 const page = connect('./redcell');
 await page.goto('https://example.com');
@@ -41,26 +85,16 @@ console.log(await page.evaluate('document.title'));
 await page.close();
 ```
 
-Targets can be CSS selectors, snapshot refs such as `@e3`, or `role:button:Save`, `label:Email`, `placeholder:Search` and `text:Total`.
+### Choosing an element
 
-## Test
-
-```sh
-blood test
-
-python3 -m http.server 8123 --bind 127.0.0.1 --directory site &
-python3 -m http.server 8124 --bind localhost --directory site &
-./redcell features http://127.0.0.1:8123 localhost:8124
-node node-client.mjs ./redcell
-node react.mjs
-
-./redcell bench 10     # speed cases, in ms
-./redcell tabs 25 4    # 25 tabs at once, 4 rounds each
-./redcell soak 500     # long run; prints memory use on Linux only
-./redcell crash        # kills a tab, then the browser
-```
-
-After changing `helper.js`, run `python3 build-helper.py` to regenerate `helper.blood`.
+| Target | Example |
+|---|---|
+| CSS selector | `#email` |
+| Snapshot ref | `@e3` |
+| Role and name | `role:button:Save` |
+| Label | `label:Email` |
+| Placeholder | `placeholder:Search` |
+| Text | `text:Total` |
 
 ## Known limits
 
@@ -69,7 +103,25 @@ After changing `helper.js`, run `python3 build-helper.py` to regenerate `helper.
 - There are no contexts, cookies, downloads, uploads or tracing yet.
 - Pages can detect the helper script (`window.__rc`).
 - On macOS, Chrome takes about 300 ms to report a crashed tab.
+- Windows, Intel Macs and Linux arm64 are untested.
+
+## Project layout
+
+```text
+src/            The program, and its tests in cdp_tests.blood
+src/lab/        Speed, stress and feature checks
+node/           Node.js client
+tests/          Node.js tests, and the pages they open
+scripts/        Test and code generation scripts
+docs/           How it works
+```
+
+[docs/architecture.md](docs/architecture.md) explains how the parts fit together.
+
+## Contributing
+
+Bug reports, fixes and ideas are welcome. Start with [CONTRIBUTING.md](CONTRIBUTING.md). To report a security problem, see [SECURITY.md](SECURITY.md).
 
 ## Licence
 
-Red Cell is released under the [MIT licence](LICENSE). It includes a copy of React for testing, also MIT. See [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).
+[MIT](LICENSE). The tests include a copy of React, also MIT: see [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).
