@@ -17,7 +17,7 @@ Red Cell drives Chrome over the DevTools Protocol. It has a built-in MCP server,
 
 - **Waits for you.** Clicks and fills wait until an element is visible, enabled, still and uncovered.
 - **Clear errors.** A failed action says why: not found, disabled, covered or still moving.
-- **Short snapshots.** A page becomes one line per heading, control or piece of text, with refs such as `@e3` to act on.
+- **Short snapshots.** A page becomes one line per heading, control or piece of text, with refs such as `@e3` to act on. Iframes are included, and long pages come in parts.
 - **Network rules, dialogs and popups**, and clicks inside cross-site iframes, from the Blood API.
 - **One small program.** About 2 MB, plus your own Chrome.
 
@@ -72,7 +72,7 @@ Chrome won't start with its sandbox on when it runs as root, which is common in 
 |---|---|
 | `open` | Opens a URL and returns a snapshot |
 | `back` | Goes back one page and returns a snapshot |
-| `snapshot` | Returns the page as short text |
+| `snapshot` | Returns the page as short text. A long page comes in parts, and `part` picks one |
 | `click` | Clicks an element |
 | `fill` | Replaces the text in a field |
 | `type` | Types into a field one key at a time |
@@ -100,7 +100,7 @@ await page.close();
 | Target | Example |
 |---|---|
 | CSS selector | `#email` |
-| Snapshot ref | `e3` or `@e3` |
+| Snapshot ref | `e3` or `@e3`, and `f1e3` in the first iframe |
 | Role and name | `role:button:Save` |
 | Label | `label:Email` |
 | Placeholder | `placeholder:Search` |
@@ -109,7 +109,8 @@ await page.close();
 ## Known limits
 
 - A page only handles events while a command is running, so a dialog or network rule can wait until the next command.
-- Clicks and `evaluate` are the only actions that work in cross-site iframes. Same-site iframes and shadow DOM can't be targeted yet.
+- Snapshot refs are the only targets that reach into iframes and shadow DOM. The other kinds search the main page.
+- An element inside an iframe that is scaled or rotated with CSS can't be clicked.
 - An agent can't switch tabs yet.
 - There are no contexts, cookies, downloads, uploads or tracing yet.
 - Pages can detect the helper script (`window.__rc`).

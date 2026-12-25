@@ -26,4 +26,7 @@ MCP client or Node.js
 - **A click is checked twice.** The helper waits until the element is ready, then Chrome sends real mouse input. If something else moved under the pointer, the helper blocks the click before the page sees it, and Red Cell tries again.
 - **Actions report what they caused.** Chrome announces a new page before it answers the next command, so `Page.settle` sends one, waits for any page that is loading, and `Page.news` says what changed.
 - **Cross-site iframes are separate targets** in Chrome, so each has its own session. New iframes are only paused while loading if the tab has network rules, because pausing slows every page load.
+- **Every iframe gets its own JavaScript context** named `redcell`, which holds the helper and the refs. Chrome returns the same context each time it's asked, until the iframe loads a new page.
+- **A click in an iframe is checked from outside too.** Mouse input always goes to the main page, so `Page.locate` adds up the iframe's position and asks Chrome what is really at that point before clicking.
+- **A tab with a cross-site iframe acts as the front tab** (focus emulation). Otherwise Chrome treats it as hidden once another tab opens, and the iframe stops getting clicks. Other tabs don't, because drawing them all slows many tabs at once.
 - **Tabs run in parallel with `fork`**, not `par_map`, which runs only as many network waits at once as there are CPU cores.

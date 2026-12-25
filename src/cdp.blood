@@ -55,8 +55,17 @@ pub struct Route {
 /// A cross-site iframe, which Chrome runs as a separate target.
 priv struct Child {
     session: str
+    /// The session of the page or iframe it is in, and that frame's id.
+    parent: str
+    parent_frame: str
     frame: str
     url: str
+}
+
+/// A frame: the main page, or any iframe.
+priv struct Frame {
+    session: str
+    id: str
 }
 
 /// One tab, with its own connection, so tabs can be driven from separate tasks.
@@ -70,6 +79,10 @@ pub struct Page {
     pub timeout_ms: u64
     priv routes: Vec<Route>
     priv children: Vec<Child>
+    /// The iframes that snapshots of this page have shown. `f1` is the first.
+    priv frames: Vec<Frame>
+    /// The iframe last acted in, or the main page.
+    priv acted: Frame
     /// Messages of the dialogs that were answered automatically, and whether that is with OK.
     pub dialogs: Vec<str>
     pub accept_dialogs: bool
@@ -219,7 +232,7 @@ pub fn Page.open(url: str, timeout_ms: u64) -> Page
     let ws = dial(url)?
     let p = Page {
         ws, target: "", session: "", next_id: 0, loaded: false, crashed: false, timeout_ms,
-        routes: [], children: [], dialogs: [], accept_dialogs: false, loading: false, moved: false, opened: [],
+        routes: [], children: [], frames: [], acted: Frame { session: "", id: "" }, dialogs: [], accept_dialogs: false, loading: false, moved: false, opened: [],
     }
     let ready: Result<(), Error> = try { Result.Ok(p.attach()?) } catch { e => Result.Err(e) }
     match move ready {
@@ -232,7 +245,7 @@ pub fn Page.open(url: str, timeout_ms: u64) -> Page
 }
 
 priv fn Page.drop_connection(move p: Page) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
-    let Page { ws, target: _, session: _, next_id: _, loaded: _, crashed: _, timeout_ms: _, routes: _, children: _, dialogs: _, accept_dialogs: _, loading: _, moved: _, opened: _ } = move p
+    let Page { ws, target: _, session: _, next_id: _, loaded: _, crashed: _, timeout_ms: _, routes: _, children: _, frames: _, acted: _, dialogs: _, accept_dialogs: _, loading: _, moved: _, opened: _ } = move p
     ws.abort()
 }
 
@@ -262,6 +275,12 @@ priv fn Page.attach(mut p: Page)
 /// page load by about 6 ms, so that only happens on tabs that have rules.
 priv fn auto_attach(pause: bool) -> str {
     "{\"autoAttach\":true,\"waitForDebuggerOnStart\":$pause,\"flatten\":true}"
+}
+
+priv fn result_u64(reply: str, key: str) -> u64 fails { Error } {
+    try { std.json.Cursor.new(reply).field("result")?.field(key)?.as_u64()? } catch {
+        _ => fail Error.BadReply { what: key.clone() },
+    }
 }
 
 priv fn result_str(reply: str, key: str) -> str fails { Error } {
@@ -336,21 +355,27 @@ priv fn param(msg: str, a: str, b: str) -> str {
     }
 }
 
+/// Whether an event is about the main page or the iframe last acted in.
+priv fn Page.watches(p: Page, msg: str) -> bool {
+    let id = param(msg, "frameId", "")
+    id == p.target || id == p.acted.id
+}
+
 priv fn Page.on_event(mut p: Page, method: str, session: str, msg: str)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
     if method == "Page.loadEventFired" {
         if session == p.session { p.loaded = true }
     } else if method == "Page.frameRequestedNavigation" {
         // Loading starts a few milliseconds after this, which can be too late for `settle`.
-        if param(msg, "frameId", "") == p.target && param(msg, "disposition", "") == "currentTab" { p.loading = true }
+        if p.watches(msg) && param(msg, "disposition", "") == "currentTab" { p.loading = true }
     } else if method == "Page.frameStartedLoading" {
-        if param(msg, "frameId", "") == p.target { p.loading = true }
+        if p.watches(msg) { p.loading = true }
     } else if method == "Page.frameStoppedLoading" {
-        if param(msg, "frameId", "") == p.target { p.loading = false }
+        if p.watches(msg) { p.loading = false }
     } else if method == "Page.navigatedWithinDocument" {
         if param(msg, "frameId", "") == p.target { p.moved = true }
     } else if method == "Page.frameNavigated" {
-        if param(msg, "frame", "id") == p.target { p.moved = true }
+        if param(msg, "frame", "id") == p.target { p.moved = true; p.frames.clear() }
     } else if method == "Page.windowOpen" {
         p.opened.push(param(msg, "url", ""))
     } else if method == "Page.javascriptDialogOpening" {
@@ -365,7 +390,10 @@ priv fn Page.on_event(mut p: Page, method: str, session: str, msg: str)
     } else if method == "Target.attachedToTarget" {
         let child = param(msg, "sessionId", "")
         if param(msg, "targetInfo", "type") == "iframe" {
-            p.children.push(Child { session: child.clone(), frame: param(msg, "targetInfo", "targetId"), url: param(msg, "targetInfo", "url") })
+            p.children.push(Child { session: child.clone(), parent: session.clone(), parent_frame: param(msg, "targetInfo", "parentFrameId"), frame: param(msg, "targetInfo", "targetId"), url: param(msg, "targetInfo", "url") })
+            // Otherwise the tab counts as hidden once another opens, and clicks don't reach this iframe.
+            // Tabs without one stay as they are, because drawing every tab makes many at once slower.
+            let _ = p.send("Emulation.setFocusEmulationEnabled", "{\"enabled\":true}")?
             let _ = p.send_to(child, "Page.enable", "{}")?
             let _ = p.send_to(child, "Page.addScriptToEvaluateOnNewDocument", "{\"source\":${quote(HELPER)}}")?
             let _ = p.send_to(child, "Target.setAutoAttach", auto_attach(p.routes.len() > 0))?
@@ -477,6 +505,10 @@ pub fn Page.goto(mut p: Page, url: str)
 pub fn Page.settle(mut p: Page)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
     // Chrome announces a new page before it answers this. The answer is lost if the page goes away.
+    if p.acted.session != p.session && p.acted.session.len() > 0 {
+        let session = p.acted.session.clone()
+        let _ = p.evaluate_in(session, 0, "1") catch { Error.Protocol { .. } => "", _ => ? }
+    }
     let _ = p.evaluate("1") catch { Error.Protocol { .. } => "", _ => ? }
     let deadline = std.sys.Clock.now() + 5_000_000_000
     while p.loading {
@@ -506,21 +538,23 @@ pub fn Page.news(mut p: Page) -> Vec<str>
 pub fn Page.evaluate(mut p: Page, expression: str) -> str
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
     let session = p.session.clone()
-    p.evaluate_in(session, expression)?
+    p.evaluate_in(session, 0, expression)?
 }
 
-priv fn Page.evaluate_in(mut p: Page, session: str, expression: str) -> str
+/// Runs JavaScript in one of a session's contexts. 0 is its page's own.
+priv fn Page.evaluate_in(mut p: Page, session: str, context: u64, expression: str) -> str
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let place = if context == 0 { "" } else { "\"contextId\":$context," }
     let id = p.send_to(
         session,
         "Runtime.evaluate",
-        "{\"expression\":${quote(expression)},\"awaitPromise\":true,\"returnByValue\":true,\"userGesture\":true}",
+        "{$place\"expression\":${quote(expression)},\"awaitPromise\":true,\"returnByValue\":true,\"userGesture\":true}",
     )?
     let reply = p.wait(id, "Runtime.evaluate")?
     let out: Result<str, str> = try {
         let r = std.json.Cursor.new(reply).field("result")?
         if r.get_field("exceptionDetails")? is .Some(d) {
-            let why = if d.get_field("exception")? is .Some(x) { x.str_or("description", "unknown error")? } else { "unknown error" }
+            let why = if d.get_field("exception")? is .Some(x) { x.str_or("description", "unknown error")?.split("\n    at ")[0].clone() } else { "unknown error" }
             Result.Err(why)
         } else if r.field("result")?.get_field("value")? is .Some(v) {
             Result.Ok(std.text.from_utf8_slice(v.raw()?)?)
@@ -542,36 +576,75 @@ priv fn json_text(v: str) -> str fails { Error } {
 
 priv fn Page.budget(p: Page) -> u64 { p.timeout_ms - p.timeout_ms / 10 }
 
+/// A frame, and the context in it that has the helper.
+priv struct Place {
+    session: str
+    frame: str
+    context: u64
+}
+
+/// Gives an iframe its own context with the helper. It is the same one each time, so refs last as
+/// long as the iframe's page does.
+priv fn Page.enter(mut p: Page, session: str, frame: str) -> Place
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let id = p.send_to(session, "Page.createIsolatedWorld", "{\"frameId\":\"$frame\",\"worldName\":\"redcell\"}")?
+    let reply = p.wait(id, "Page.createIsolatedWorld")?
+    let context = result_u64(reply, "executionContextId")?
+    let _ = p.evaluate_in(session, context, HELPER)?
+    Place { session: session.clone(), frame: frame.clone(), context }
+}
+
+/// The number in a ref such as `f2e3`, or 0 for any other target.
+priv fn frame_number(target: str) -> u64 {
+    let parts = target.replace("@", "").split("e")
+    if parts.len() != 2 || !parts[0].starts_with("f") { return 0 }
+    let _ = std.num.parse_u64(parts[1]) catch { _ => return 0 }
+    std.num.parse_u64(parts[0].replace("f", "")) catch { _ => 0 }
+}
+
+/// Finds which frame `target` is in: a ref such as `f2e3` names one, and the rest are the main page's.
+priv fn Page.place(mut p: Page, target: str) -> Place
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let n = frame_number(target)
+    if n == 0 {
+        p.acted = Frame { session: p.session.clone(), id: p.target.clone() }
+        return Place { session: p.session.clone(), frame: p.target.clone(), context: 0 }
+    }
+    let stale = "stale ref $target: take a new snapshot"
+    if n > p.frames.len() { fail Error.Usage { why: stale } }
+    p.acted = Frame { session: p.frames[n - 1].session.clone(), id: p.frames[n - 1].id.clone() }
+    let (session, id) = (p.acted.session.clone(), p.acted.id.clone())
+    p.enter(session, id) catch { Error.Protocol { .. } => fail Error.Usage { why: stale }, _ => ? }
+}
+
+/// Calls the helper in the frame `target` is in.
+priv fn Page.help(mut p: Page, target: str, call: str) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let at = p.place(target)?
+    p.evaluate_in(at.session, at.context, "__rc.$call")?
+}
+
 /// Waits until `target` is visible, enabled, still and uncovered, then clicks it with real mouse
 /// input. If something else moves under the pointer first, the page never sees the click and
 /// Red Cell tries again. `target` is a CSS selector, or a snapshot ref such as `@e3`.
 pub fn Page.click(mut p: Page, target: str)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
-    let session = p.session.clone()
-    p.click_in(session, target, 0.0, 0.0)?
+    let at = p.place(target)?
+    p.click_in(at, target)?
 }
 
 /// Clicks inside the cross-site iframe whose URL contains `url_part`.
 pub fn Page.frame_click(mut p: Page, url_part: str, target: str)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
     let (session, frame) = p.child(url_part)?
-    let owner = p.call("DOM.getFrameOwner", "{\"frameId\":\"$frame\"}")?
-    let node: u64 = try { std.json.Cursor.new(owner).field("result")?.field("backendNodeId")?.as_u64()? } catch { _ => fail Error.BadReply { what: "DOM.getFrameOwner" } }
-    let boxed = p.call("DOM.getBoxModel", "{\"backendNodeId\":$node}")?
-    let (x, y): (f64, f64) = try {
-        let q = std.json.Cursor.new(boxed).field("result")?.field("model")?.field("content")?
-        (q.index(0)?.as_f64()?, q.index(1)?.as_f64()?)
-    } catch {
-        _ => fail Error.BadReply { what: "DOM.getBoxModel" },
-    }
-    p.click_in(session, target, x, y)?
+    p.click_in(Place { session, frame, context: 0 }, target)?
 }
 
 /// Runs JavaScript inside the cross-site iframe whose URL contains `url_part`.
 pub fn Page.frame_evaluate(mut p: Page, url_part: str, expression: str) -> str
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
     let (session, _) = p.child(url_part)?
-    p.evaluate_in(session, expression)?
+    p.evaluate_in(session, 0, expression)?
 }
 
 priv fn Page.child(mut p: Page, url_part: str) -> (str, str)
@@ -583,17 +656,72 @@ priv fn Page.child(mut p: Page, url_part: str) -> (str, str)
     }
 }
 
-priv fn Page.click_in(mut p: Page, session: str, target: str, left_x: f64, top_y: f64)
+/// The session and node of the element that holds an iframe. A cross-site iframe's is in its parent.
+priv fn Page.owner(mut p: Page, session: str, frame: str) -> (str, u64)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let outer = session.clone()
+    for c in p.children { if c.frame == frame { outer = c.parent.clone() } }
+    let id = p.send_to(outer, "DOM.getFrameOwner", "{\"frameId\":\"$frame\"}")?
+    let node = result_u64(p.wait(id, "DOM.getFrameOwner")?, "backendNodeId")?
+    (outer, node)
+}
+
+/// Turns a point in an iframe into a point in the window. Fails with `Usage` if something covers it.
+// shortcut: ignores CSS scaling and rotation of the iframe, so use all four corners of its box if pages need that.
+priv fn Page.locate(mut p: Page, at: Place, left: f64, top: f64) -> (f64, f64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let (x, y) = (left, top)
+    let session = at.session.clone()
+    let frame = at.frame.clone()
+    loop {
+        let (outer, node) = p.owner(session, frame)?
+        let id = p.send_to(outer, "DOM.getBoxModel", "{\"backendNodeId\":$node}")?
+        let boxed = p.wait(id, "DOM.getBoxModel")?
+        try {
+            let q = std.json.Cursor.new(boxed).field("result")?.field("model")?.field("content")?
+            x += q.index(0)?.as_f64()?
+            y += q.index(1)?.as_f64()?
+        } catch {
+            _ => fail Error.BadReply { what: "DOM.getBoxModel" },
+        }
+        // Chrome counts this point from the top of the document, not of the window.
+        let point = p.evaluate_in(outer, 0, "({x:Math.floor($x+scrollX),y:Math.floor($y+scrollY)})")?
+        let id = p.send_to(outer, "DOM.getNodeForLocation", point)?
+        let hit = p.wait(id, "DOM.getNodeForLocation")?
+        let clear = if outer == session { result_str(hit, "frameId")? == frame } else { result_u64(hit, "backendNodeId")? == node }
+        if !clear { fail Error.Usage { why: "covered by another element" } }
+        if outer == p.session { return (x, y) }
+        for c in p.children { if c.session == outer { frame = c.frame.clone() } }
+        session = outer
+    }
+}
+
+priv fn Page.click_in(mut p: Page, at: Place, target: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let session = at.session.clone()
     let deadline = std.sys.Clock.now() + p.budget() * 1_000_000
+    let why = "$target kept moving away from the pointer"
     while std.sys.Clock.now() < deadline {
         let left = (deadline - std.sys.Clock.now()) / 1_000_000
-        let at = p.evaluate_in(session, "__rc.act(${quote(target)},1,$left)")?
+        let found = p.evaluate_in(session, at.context, "__rc.act(${quote(target)},1,$left)")?
         let (x, y): (f64, f64) = try {
-            let c = std.json.Cursor.new(at)
-            (c.field("x")?.as_f64()? + left_x, c.field("y")?.as_f64()? + top_y)
+            let c = std.json.Cursor.new(found)
+            (c.field("x")?.as_f64()?, c.field("y")?.as_f64()?)
         } catch {
             _ => fail Error.BadReply { what: "click" },
+        }
+        if at.frame != p.target {
+            // The page around a cross-site iframe may still be scrolling to it, so this can fail at first.
+            let spot: Option<(f64, f64)> = try { .Some(p.locate(at, x, y)?) } catch {
+                Error.Usage { .. } => .None,
+                Error.Protocol { .. } => .None,
+                e => fail e,
+            }
+            if spot is .Some(s) { x = s.0; y = s.1 } else {
+                why = "timeout waiting for $target: covered by another element"
+                p.idle(20)?
+                continue
+            }
         }
         let first = p.send("Input.dispatchMouseEvent", "{\"type\":\"mouseMoved\",\"x\":$x,\"y\":$y}")?
         let _ = p.send(
@@ -607,36 +735,117 @@ priv fn Page.click_in(mut p: Page, session: str, target: str, left_x: f64, top_y
         p.wait_batch(first, last)?
         // Asked separately: a script call batched with mouse input makes Chrome wait for a frame.
         // If the click navigated, the new page has nothing to report, and the click worked.
-        let landed = p.evaluate_in(session, "window.__rc?__rc.landed():'ok'") catch {
+        let landed = p.evaluate_in(session, at.context, "window.__rc?__rc.landed():'ok'") catch {
             Error.Protocol { .. } => "",
             _ => ?,
         }
         if landed != "\"moved\"" { return }
     }
-    fail Error.Timeout { what: "$target kept moving away from the pointer" }
+    fail Error.Timeout { what: why }
 }
 
 /// Waits for an input, selects what's in it and types `value` over it.
 pub fn Page.fill(mut p: Page, target: str, value: str)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
-    let _ = p.evaluate("__rc.act(${quote(target)},2,${p.budget()})")?
+    let _ = p.help(target, "act(${quote(target)},2,${p.budget()})")?
     let _ = p.call("Input.insertText", "{\"text\":${quote(value)}}")?
 }
 
 /// Waits for an element and returns its text.
 pub fn Page.text_content(mut p: Page, target: str) -> str
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
-    json_text(p.evaluate("__rc.act(${quote(target)},3,${p.budget()})")?)?
+    json_text(p.help(target, "act(${quote(target)},3,${p.budget()})")?)?
 }
 
 /// A short text view of the page for an agent: one line per heading, control or text run.
-/// Controls carry a ref (`e3`) that `click`, `fill` and `text_content` accept as `@e3`.
+/// Controls carry a ref (`e3`) that `click`, `fill` and `text_content` accept as `@e3`. The text of
+/// each visible iframe follows, with refs such as `f1e3`.
 pub fn Page.snapshot(mut p: Page) -> str
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
     let text = json_text(p.evaluate("__rc.snap()")?)?
     // The text starts with the title and address, so `news` needn't repeat them.
     p.moved = false
+    if !text.contains("\niframe") { return text }
+    let shown: Vec<Frame> = []
+    let main = p.session.clone()
+    let tree = p.call("Page.getFrameTree", "{}")?
+    p.add_frames(main, tree, mut shown)?
+    // An iframe's own cross-site iframes come after it, so each one's parent was looked at first.
+    let i: u64 = 0
+    while i < p.children.len() {
+        let (session, frame, parent) = (p.children[i].session.clone(), p.children[i].frame.clone(), p.children[i].parent_frame.clone())
+        i += 1
+        let within = parent == p.target
+        for f in shown { if f.id == parent { within = true } }
+        if !within || !p.is_shown(session, frame)? { continue }
+        shown.push(Frame { session: session.clone(), id: frame })
+        let id = p.send_to(session, "Page.getFrameTree", "{}")?
+        let tree = p.wait(id, "Page.getFrameTree") catch { Error.Protocol { .. } => continue, _ => ? }
+        p.add_frames(session, tree, mut shown)?
+    }
+    for f in shown {
+        let n: u64 = 0
+        let count: u64 = 0
+        for g in mut p.frames {
+            count += 1
+            if g.id == f.id { n = count; g.session = f.session.clone() }
+        }
+        if n == 0 { p.frames.push(Frame { session: f.session.clone(), id: f.id.clone() }); n = count + 1 }
+        // An iframe can go away while this looks at it.
+        let more: Result<str, Error> = try {
+            let at = p.enter(f.session, f.id)?
+            Result.Ok(json_text(p.evaluate_in(at.session, at.context, "__rc.snap('f$n')")?)?)
+        } catch { e => Result.Err(e) }
+        match move more {
+            .Ok(t) => if t.len() > 0 { text.push("\n\n"); text.push(t) },
+            .Err(Error.Protocol { .. }) => {},
+            .Err(e) => fail e,
+        }
+    }
     text
+}
+
+/// Adds the visible iframes of a `Page.getFrameTree` reply, outer ones first.
+priv fn Page.add_frames(mut p: Page, session: str, tree: str, mut shown: Vec<Frame>)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let found: Vec<(str, str)> = []
+    try { frame_ids(std.json.Cursor.new(tree).field("result")?.field("frameTree")?, mut found)? } catch {
+        _ => fail Error.BadReply { what: "Page.getFrameTree" },
+    }
+    for (id, parent) in found {
+        let within = parent == p.target
+        for f in shown { if f.id == parent { within = true } }
+        if within && p.is_shown(session, id)? { shown.push(Frame { session: session.clone(), id: id.clone() }) }
+    }
+}
+
+/// Lists the frames inside a frame, each with its parent's id.
+priv fn frame_ids(tree: std.json.Cursor, mut found: Vec<(str, str)>) fails { std.json.Bad } {
+    let parent = tree.field("frame")?.str_or("id", "")?
+    if tree.get_field("childFrames")? is .Some(list) {
+        let inner = list
+        while inner.next_elem()? is .Some(c) {
+            found.push((c.field("frame")?.str_or("id", "")?, parent.clone()))
+            frame_ids(c, mut found)?
+        }
+    }
+}
+
+/// Whether an iframe is visible and big enough to use. Trackers often add ones a pixel wide.
+priv fn Page.is_shown(mut p: Page, session: str, frame: str) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let reply: Result<str, Error> = try {
+        let (outer, node) = p.owner(session, frame)?
+        let id = p.send_to(outer, "DOM.resolveNode", "{\"backendNodeId\":$node}")?
+        let object: str = try { std.json.Cursor.new(p.wait(id, "DOM.resolveNode")?).field("result")?.field("object")?.str_or("objectId", "")? } catch { _ => "" }
+        let id = p.send_to(outer, "Runtime.callFunctionOn", "{\"objectId\":${quote(object)},\"returnByValue\":true,\"functionDeclaration\":\"function(){const r=this.getBoundingClientRect();return r.width>=20&&r.height>=20&&this.checkVisibility({visibilityProperty:true})}\"}")?
+        Result.Ok(p.wait(id, "Runtime.callFunctionOn")?)
+    } catch { e => Result.Err(e) }
+    match move reply {
+        .Ok(r) => r.contains("\"value\":true"),
+        .Err(Error.Protocol { .. }) => false,
+        .Err(e) => fail e,
+    }
 }
 
 /// The page's title.
@@ -668,7 +877,7 @@ pub fn Page.set_content(mut p: Page, html: str)
 /// Types `text` one key at a time.
 pub fn Page.type_text(mut p: Page, target: str, text: str)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
-    let _ = p.evaluate("__rc.act(${quote(target)},2,${p.budget()})")?
+    let _ = p.help(target, "act(${quote(target)},2,${p.budget()})")?
     let first = p.next_id + 1
     for c in text.chars() {
         let k = ""
@@ -717,32 +926,32 @@ pub fn Page.press(mut p: Page, key: str)
 /// Picks the option whose value or label is `value`.
 pub fn Page.select_option(mut p: Page, target: str, value: str)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
-    let _ = p.evaluate("__rc.select(${quote(target)},${quote(value)},${p.budget()})")?
+    let _ = p.help(target, "select(${quote(target)},${quote(value)},${p.budget()})")?
 }
 
 /// Ticks a checkbox or radio button, if it isn't already ticked.
 pub fn Page.check(mut p: Page, target: str)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
-    if p.evaluate("__rc.checked(${quote(target)},${p.budget()})")? == "true" { return }
+    if p.help(target, "checked(${quote(target)},${p.budget()})")? == "true" { return }
     p.click(target)?
 }
 
 /// How many elements match.
 pub fn Page.count(mut p: Page, target: str) -> u64
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
-    std.num.parse_u64(p.evaluate("__rc.find(${quote(target)}).length")?) catch { _ => fail Error.BadReply { what: "count" } }
+    std.num.parse_u64(p.help(target, "find(${quote(target)}).length")?) catch { _ => fail Error.BadReply { what: "count" } }
 }
 
 /// The visible text of match number `n`, counting from 0.
 pub fn Page.inner_text(mut p: Page, target: str, n: u64) -> str
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
-    json_text(p.evaluate("__rc.find(${quote(target)})[$n].innerText")?)?
+    json_text(p.help(target, "find(${quote(target)})[$n].innerText")?)?
 }
 
 /// Waits until a match is visible (`want` true) or hidden or gone (`want` false).
 pub fn Page.wait_for(mut p: Page, target: str, want: bool)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
-    let _ = p.evaluate("__rc.wait(${quote(target)},$want,${p.budget()})")?
+    let _ = p.help(target, "wait(${quote(target)},$want,${p.budget()})")?
 }
 
 /// Goes back in history and waits for the page to load.

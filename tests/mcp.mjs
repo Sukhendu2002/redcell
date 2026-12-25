@@ -5,7 +5,7 @@ import { createServer } from 'node:http';
 import { createInterface } from 'node:readline';
 
 const pages = {
-  '/': `<title>Home</title><a href=/slow>Slow page</a> <a href=/other target=_blank>Other tab</a>
+  '/': `<title>Home</title><a href=/slow>Worth the wait</a> <a href=/other target=_blank>Other tab</a>
     <button onclick="answer=confirm('Sure?')">Ask</button> <button onclick="history.pushState(0,'','/step2')">Next step</button>
     <button onclick="this.textContent='Done'">Plain</button>
     <label>Size <select onchange="if(value==='Large')location='/large'"><option>Small<option>Large</select></label>
@@ -15,16 +15,31 @@ const pages = {
     <button onclick="this.textContent=prompt('Name?','Ada')">Rename</button><a href=/empty>Empty reply</a> <a href=/file>File</a> <a href="javascript:void 0">Script link</a><script>onkeydown=e=>keys.textContent+=[e.key,e.code,e.keyCode]+' '</script>`,
   '/slow': '<title>Slow</title><h1>Worth the wait</h1>',
   '/large': '<title>Large</title><h1>Large size</h1>',
-  '/long': '<title>Long</title>' + '<p>line</p>'.repeat(2000),
+  '/long': '<title>Long</title>' + Array.from({ length: 2000 }, (_, i) => `<p>Line ${i} of the report</p>`).join('') + '<button>The end</button>',
+  // Below the fold: an iframe on this site, one on another port and one on another site, each with one inside it.
+  '/frames': () => `<title>Frames</title><h1>Top</h1><button>Outside</button><div style="height:1500px"></div>
+    ${[home, otherPort, otherSite].map(site => `<iframe title=Box style="margin:20px;border:7px solid;width:500px;height:300px" src="${site}box"></iframe>`).join('')}
+    <iframe style="display:none" src="/box"></iframe><iframe width=1 height=1 src="/box"></iframe>`,
+  '/box': () => `<title>Box</title><div style="height:400px"></div><label>Word <input></label>
+    <select aria-label=Pick><option>One<option>Two</select><button onclick="this.textContent=event.isTrusted+' '+document.querySelector('input').value">Send</button>
+    <iframe width=300 height=100 src="${home}leaf"></iframe>`,
+  '/leaf': '<title>Leaf</title><button onclick="this.textContent=\'clicked \'+event.isTrusted">Leaf button</button>',
+  '/around': () => `<title>Around</title><script>document.write('<iframe src="'+location.search.slice(1)+'link"></iframe>')</script>`,
+  '/link': '<title>Link</title><a href=/slow>Next</a>',
+  '/covered': () => `<title>Covered</title><script>document.write('<iframe src="'+location.search.slice(1)+'leaf" style="position:absolute;left:0;top:0"></iframe>')</script>
+    <div id=cover onpointerdown="document.title='hit'" style="position:absolute;left:0;top:0;width:900px;height:600px"></div>`,
 };
-const server = createServer((request, response) => {
+const handle = (request, response) => {
   if (request.url === '/empty') return response.writeHead(204).end();
   if (request.url === '/file') return response.writeHead(200, { 'content-disposition': 'attachment' }).end('data');
   response.setHeader('content-type', 'text/html');
-  setTimeout(() => response.end(pages[request.url] ?? '<title>Other</title>'), request.url === '/slow' ? 500 : 0);
-}).listen(0, '127.0.0.1');
-await new Promise(done => server.once('listening', done));
-const home = `http://127.0.0.1:${server.address().port}/`;
+  const page = pages[request.url.split('?')[0]] ?? '<title>Other</title>';
+  setTimeout(() => response.end(typeof page === 'function' ? page() : page), request.url === '/slow' ? 500 : 0);
+};
+const servers = [createServer(handle), createServer(handle)];
+for (const server of servers) await new Promise(done => server.listen(0, '127.0.0.1', done));
+const [port, port2] = servers.map(server => server.address().port);
+const home = `http://127.0.0.1:${port}/`, otherPort = `http://127.0.0.1:${port2}/`, otherSite = `http://localhost:${port}/`;
 
 const redcell = spawn('./redcell', ['mcp'], { stdio: ['pipe', 'pipe', 'inherit'] });
 const waiting = new Map();
@@ -50,6 +65,7 @@ const refuses = async (name, args, why) => {
   const reply = await tool(name, args);
   assert.equal(reply.isError, true, `${name} should have failed`);
   assert.match(reply.text, why);
+  assert.doesNotMatch(reply.text, /\n +at /, 'no stack trace');
 };
 
 const about = await send('initialize', { protocolVersion: '2025-06-18' });
@@ -67,7 +83,7 @@ assert.equal(await works('click', { target: ref }), 'ok');
 assert.equal(await works('click', { target: '@' + ref }), 'ok');
 
 // A click waits for the page it opens, and says where the agent ended up.
-assert.equal(await works('click', { target: 'text:Slow page' }), `ok\nNow at "Slow" ${home}slow`);
+assert.equal(await works('click', { target: 'text:Worth the wait' }), `ok\nNow at "Slow" ${home}slow`);
 assert.match(await works('snapshot'), /Worth the wait/);
 assert.match(await works('back'), /# Home/);
 assert.equal(await works('click', { target: 'role:button:Next step' }), `ok\nNow at "Home" ${home}step2`);
@@ -112,7 +128,61 @@ assert.equal(Buffer.from(first.data, 'base64').subarray(1, 4).toString(), 'PNG')
 
 // Evaluate returns JSON alone, with anything else in a second item.
 assert.equal((await tool('evaluate', { expression: '[1, 2]' })).first.text, '[1,2]');
-assert.match(await works('open', { url: home + 'long' }), /cut short/);
+
+// A long page comes in parts, and any part can be read.
+const start1 = await works('open', { url: home + 'long' });
+assert.ok(start1.length < 11000, `the first part is ${start1.length} long`);
+const parts = +/part 1 of (\d+)\. .*part 2 .*part \1 /.exec(start1)[1];
+const all = [start1];
+for (let part = 2; part <= parts; part++) all.push(await works('snapshot', { part }));
+for (let i = 0; i < 2000; i++) assert.equal(all.join('\n').split(`\nLine ${i} of`).length, 2, `line ${i} appears once`);
+assert.equal(await works('click', { target: /(e\d+) button The end$/.exec(all.at(-1))[1] }), 'ok');
+await refuses('snapshot', { part: parts + 1 }, /only \d+ parts/);
+await refuses('snapshot', { part: 'two' }, /number/);
+
+// Every kind of iframe works like the rest of the page.
+await works('open', { url: home + 'frames' });
+let view = '';
+for (let i = 0; i < 40 && view.split('button Leaf button').length < 4; i++) view = await works('snapshot');
+assert.equal(view.split('iframe Box').length, 4, view);
+const boxes = [...view.matchAll(/Inside iframe (f\d+): Box\n(\S+)/g)];
+assert.deepEqual(boxes.map(m => m[2]).sort(), [home, otherPort, otherSite].map(site => site + 'box').sort(), 'hidden and tiny iframes are left out');
+for (const [, frame] of boxes) {
+  const ref = what => new RegExp(`(${frame}e\\d+) ${what}`).exec(view)[1];
+  assert.equal(await works('fill', { target: ref('textbox Word'), text: 'old' }), 'ok');
+  assert.equal(await works('type', { target: ref('textbox Word'), text: 'plum' }), 'ok');
+  assert.equal(await works('press', { key: 's' }), 'ok');
+  assert.equal(await works('select', { target: ref('select Pick'), option: 'Two' }), 'ok');
+  assert.equal(await works('click', { target: ref('button Send') }), 'ok');
+}
+for (const [, ref] of view.matchAll(/(f\d+e\d+) button Leaf button/g)) assert.equal(await works('click', { target: ref }), 'ok');
+assert.equal(await works('click', { target: 'role:button:Outside' }), 'ok');
+view = await works('snapshot');
+assert.equal(view.split('button true plums').length, 4, view);
+assert.equal(view.split('select Pick = Two').length, 4, view);
+assert.equal(view.split('button clicked true').length, 4, view);
+
+// Something over an iframe is never clicked by mistake, and a click that loads the iframe's next page waits for it.
+for (const site of [home, otherSite]) {
+  let inner = '';
+  await works('open', { url: home + 'covered?' + site });
+  for (let i = 0; i < 40 && !inner.includes('button Leaf'); i++) inner = await works('snapshot');
+  await works('evaluate', { expression: 'setTimeout(() => cover.remove(), 500)' });
+  assert.equal(await works('click', { target: 'f1e1' }), 'ok');
+  assert.match(await works('snapshot'), /^# Covered\n[^]*button clicked true/);
+  await works('open', { url: home + 'around?' + site });
+  for (let i = 0; i < 40 && !inner.includes('link Next'); i++) inner = await works('snapshot');
+  assert.equal(await works('wait', { target: 'f1e1' }), 'ok');
+  assert.equal(await works('click', { target: 'f1e1' }), 'ok');
+  assert.match(await works('snapshot'), /Worth the wait/);
+  await refuses('click', { target: 'f1e1' }, /take a new snapshot/);
+}
+await works('open', { url: home + 'frames' });
+await works('snapshot');
+await refuses('click', { target: 'f99e1' }, /take a new snapshot/);
+const gone = /(f\d+e\d+) button Send|(f\d+e\d+) button true/.exec(view).slice(1).find(Boolean);
+await works('evaluate', { expression: "document.querySelectorAll('iframe').forEach(f => f.remove())" });
+await refuses('click', { target: gone }, /take a new snapshot/);
 
 const start = performance.now();
 await refuses('click', {}, /click needs "target"/);
@@ -125,6 +195,5 @@ assert.ok(performance.now() - start < 2000, 'bad arguments fail at once');
 
 redcell.stdin.end();
 await new Promise(done => redcell.on('exit', done));
-server.closeAllConnections();
-server.close();
+for (const server of servers) { server.closeAllConnections(); server.close(); }
 console.log(`PASS mcp: ${tools.length} tools`);

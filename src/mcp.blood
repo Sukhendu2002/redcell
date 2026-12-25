@@ -1,12 +1,12 @@
 /// A small Model Context Protocol server over stdio.
 namespace redcell
 
-priv const GUIDE: str = "Open a page, then act on it with the refs its snapshot prints, such as e3. A target can also be a CSS selector, role:button:Save, label:Email, placeholder:Search or text:Total, and must match one element. Actions wait until the element is ready, and report any new page, dialog or tab. They don't return a snapshot, so take one when you need to see the page again. Refs stop working when the page changes."
+priv const GUIDE: str = "Open a page, then act on it with the refs its snapshot prints, such as e3, or f1e3 in an iframe. A target can also be a CSS selector, role:button:Save, label:Email, placeholder:Search or text:Total, and must match one element outside iframes. Actions wait until the element is ready, and report any new page, dialog or tab. They don't return a snapshot, so take one when you need to see the page again. Refs stop working when the page changes."
 
 priv const TOOLS: str = r##"{"tools":[
 {"name":"open","description":"Open a URL. Returns a snapshot.","inputSchema":{"type":"object","properties":{"url":{"type":"string"}},"required":["url"]}},
 {"name":"back","description":"Go back one page. Returns a snapshot.","inputSchema":{"type":"object","properties":{}}},
-{"name":"snapshot","description":"Text view of the page. Controls carry refs such as e3.","inputSchema":{"type":"object","properties":{}}},
+{"name":"snapshot","description":"Text view of the page. Controls carry refs such as e3, or f1e3 in an iframe. A long page comes in parts.","inputSchema":{"type":"object","properties":{"part":{"type":"integer","description":"Which part of a long page. The first is 1."}}}},
 {"name":"click","description":"Click an element. Dialogs are cancelled unless accept is true.","inputSchema":{"type":"object","properties":{"target":{"type":"string","description":"A ref such as e3, a CSS selector, role:button:Save, label:Email, placeholder:Search or text:Total"},"accept":{"type":"boolean"}},"required":["target"]}},
 {"name":"fill","description":"Replace the text in a field.","inputSchema":{"type":"object","properties":{"target":{"type":"string"},"text":{"type":"string"}},"required":["target","text"]}},
 {"name":"type","description":"Like fill, but one key at a time. Slower, for fields that react to each key.","inputSchema":{"type":"object","properties":{"target":{"type":"string"},"text":{"type":"string"}},"required":["target","text"]}},
@@ -24,13 +24,32 @@ priv fn arg(args: std.json.Cursor, tool: str, key: str) -> str fails { Error } {
     fail Error.Usage { why: "$tool needs \"$key\", as text" }
 }
 
+/// Cuts a long snapshot between lines, so an agent can read it a few thousand tokens at a time.
+priv fn part_of(text: str, n: u64) -> str fails { Error } {
+    let parts: Vec<str> = []
+    let part = ""
+    for line in text.lines() {
+        if part.len() > 0 && part.len() + line.len() > 10_000 { parts.push(part); part = "" } else if part.len() > 0 { part.push("\n") }
+        part.push(line)
+    }
+    parts.push(part)
+    let count = parts.len()
+    if n == 0 || n > count { fail Error.Usage { why: "there is no part $n: the page has only $count parts" } }
+    let out = parts[n - 1].clone()
+    if n < count { out.push("\n… part $n of $count. Take a snapshot with part ${n + 1} to read on, or part $count for the end.") }
+    out
+}
+
 /// Runs one tool and returns its result as an MCP content item.
 priv fn mcp_tool(mut p: Page, name: str, args: std.json.Cursor) -> str
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
     p.accept_dialogs = args.bool_or("accept", false) ?? false
-    if name == "open" { p.goto(arg(args, name, "url")?)?; p.settle()?; return text_item(p.snapshot()?) }
-    if name == "back" { p.go_back()?; p.settle()?; return text_item(p.snapshot()?) }
-    if name == "snapshot" { return text_item(p.snapshot()?) }
+    if name == "open" { p.goto(arg(args, name, "url")?)?; p.settle()?; return text_item(part_of(p.snapshot()?, 1)?) }
+    if name == "back" { p.go_back()?; p.settle()?; return text_item(part_of(p.snapshot()?, 1)?) }
+    if name == "snapshot" {
+        let part = args.opt_u64("part") catch { _ => fail Error.Usage { why: "part must be a number" } }
+        return text_item(part_of(p.snapshot()?, part ?? 1)?)
+    }
     if name == "evaluate" { return text_item(p.evaluate(arg(args, name, "expression")?)?) }
     if name == "screenshot" { return "{\"type\":\"image\",\"mimeType\":\"image/png\",\"data\":\"${p.screenshot_base64()?}\"}" }
     if name == "fill" { p.fill(arg(args, name, "target")?, arg(args, name, "text")?)?; return text_item("ok") }
