@@ -19,7 +19,7 @@ It builds Red Cell and runs every check in about 30 seconds, using a separate Ch
 While you work, these are quicker (the first needs `REDCELL_CHROME` set):
 
 ```sh
-blood test       # browser tests in src/cdp_tests.blood
+blood test       # browser tests in tests/cdp_tests.blood
 blood check      # types and ownership only
 ```
 

@@ -120,10 +120,10 @@ await page.close();
 ## Project layout
 
 ```text
-src/            The program, and its tests in cdp_tests.blood
+src/            The program
 src/lab/        Speed, stress and feature checks
 node/           Node.js client
-tests/          Node.js tests, and the pages they open
+tests/          Blood and Node.js tests, and the pages they open
 scripts/        Test and code generation scripts
 docs/           How it works
 ```
