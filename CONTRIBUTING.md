@@ -50,6 +50,7 @@ Never edit `src/helper.blood` by hand. It is generated from `src/helper.js`, and
 ## Pull requests
 
 - Keep each pull request to one change.
+- Start commit messages and pull request titles with a [Conventional Commits](https://www.conventionalcommits.org) keyword: `feat:`, `fix:`, `perf:`, `docs:`, `test:`, `refactor:` or `chore:`. For example, `fix: close Chrome on Linux when Red Cell is killed`.
 - Add a test that fails without your fix.
 - Don't weaken or remove a check to make it pass.
 - Say which system and Chrome version you tested on.
