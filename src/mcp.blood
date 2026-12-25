@@ -6,7 +6,7 @@ priv const GUIDE: str = "Open a page, then act on it with the refs its snapshot 
 priv const TOOLS: str = r##"{"tools":[
 {"name":"open","description":"Open a URL. Returns a snapshot.","inputSchema":{"type":"object","properties":{"url":{"type":"string"}},"required":["url"]}},
 {"name":"back","description":"Go back one page. Returns a snapshot.","inputSchema":{"type":"object","properties":{}}},
-{"name":"snapshot","description":"Text view of the page. Controls carry refs such as e3, or f1e3 in an iframe. A long page comes in parts.","inputSchema":{"type":"object","properties":{"part":{"type":"integer","description":"Which part of a long page. The first is 1."}}}},
+{"name":"snapshot","description":"Text view of the page. Controls carry refs such as e3, or f1e3 in an iframe. A long page comes in parts.","inputSchema":{"type":"object","properties":{"find":{"type":"string","description":"Return only the lines near this text."},"part":{"type":"integer","description":"Which part of a long page. The first is 1."}}}},
 {"name":"click","description":"Click an element. Dialogs are cancelled unless accept is true.","inputSchema":{"type":"object","properties":{"target":{"type":"string","description":"A ref such as e3, a CSS selector, role:button:Save, label:Email, placeholder:Search or text:Total"},"accept":{"type":"boolean"}},"required":["target"]}},
 {"name":"fill","description":"Replace the text in a field.","inputSchema":{"type":"object","properties":{"target":{"type":"string"},"text":{"type":"string"}},"required":["target","text"]}},
 {"name":"type","description":"Like fill, but one key at a time. Slower, for fields that react to each key.","inputSchema":{"type":"object","properties":{"target":{"type":"string"},"text":{"type":"string"}},"required":["target","text"]}},
@@ -16,6 +16,11 @@ priv const TOOLS: str = r##"{"tools":[
 {"name":"screenshot","description":"PNG of the visible page. Use snapshot unless you need to see the layout.","inputSchema":{"type":"object","properties":{}}},
 {"name":"evaluate","description":"Run JavaScript and return JSON.","inputSchema":{"type":"object","properties":{"expression":{"type":"string"}},"required":["expression"]}}
 ]}"##
+
+/// Some pages never finish loading, but can be used long before that.
+priv const LOAD_MS: u64 = 10_000
+/// How long an action waits for its element, so an agent soon hears about a wrong target.
+priv const ACTION_MS: u64 = 10_000
 
 priv fn text_item(s: str) -> str { "{\"type\":\"text\",\"text\":${quote(s)}}" }
 
@@ -40,15 +45,59 @@ priv fn part_of(text: str, n: u64) -> str fails { Error } {
     out
 }
 
+/// Waits for a new page and returns its snapshot. Some sites show a blank page for a second or two
+/// before the real one, so a blank page gets 5 seconds to turn into something.
+priv fn Page.arrive(mut p: Page) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let _ = p.wait_load(LOAD_MS)?
+    let deadline = std.sys.Clock.now() + 5_000_000_000
+    loop {
+        p.settle()?
+        let text = p.snapshot() catch { Error.Protocol { .. } => "", _ => ? }
+        if text.lines().len() > 2 || std.sys.Clock.now() >= deadline { return text }
+        p.idle(100)?
+    }
+}
+
+/// Keeps the title, the address, and the lines near each one that contains `what`.
+priv fn lines_with(text: str, what: str) -> str {
+    let want = std.text.ascii_upper_str(what)
+    let lines = text.lines()
+    let near: Vec<bool> = []
+    for _ in lines { near.push(false) }
+    let found = false
+    let i: u64 = 0
+    while i < lines.len() {
+        if std.text.ascii_upper_str(lines[i]).contains(want) {
+            found = true
+            let j = if i < 2 { 0 } else { i - 2 }
+            while j < lines.len() && j <= i + 2 { near[j] = true; j += 1 }
+        }
+        i += 1
+    }
+    if !found { return "Nothing on the page contains \"$what\"." }
+    let out = "${lines[0]}\n${lines[1]}"
+    let gap = false
+    i = 2
+    while i < lines.len() {
+        if near[i] { if gap { out.push("\n…") }; out.push("\n"); out.push(lines[i]); gap = false } else { gap = true }
+        i += 1
+    }
+    if gap { out.push("\n…") }
+    out
+}
+
 /// Runs one tool and returns its result as an MCP content item.
 priv fn mcp_tool(mut p: Page, name: str, args: std.json.Cursor) -> str
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
     p.accept_dialogs = args.bool_or("accept", false) ?? false
-    if name == "open" { p.goto(arg(args, name, "url")?)?; p.settle()?; return text_item(part_of(p.snapshot()?, 1)?) }
-    if name == "back" { p.go_back()?; p.settle()?; return text_item(part_of(p.snapshot()?, 1)?) }
+    if name == "open" { p.navigate(arg(args, name, "url")?)?; return text_item(part_of(p.arrive()?, 1)?) }
+    if name == "back" { p.go_back()?; return text_item(part_of(p.arrive()?, 1)?) }
     if name == "snapshot" {
         let part = args.opt_u64("part") catch { _ => fail Error.Usage { why: "part must be a number" } }
-        return text_item(part_of(p.snapshot()?, part ?? 1)?)
+        let what = args.str_or("find", "") catch { _ => fail Error.Usage { why: "find must be text" } }
+        let text = p.snapshot()?
+        return text_item(part_of(if what.is_empty() { text } else { lines_with(text, what) }, part ?? 1)?)
     }
     if name == "evaluate" { return text_item(p.evaluate(arg(args, name, "expression")?)?) }
     if name == "screenshot" { return "{\"type\":\"image\",\"mimeType\":\"image/png\",\"data\":\"${p.screenshot_base64()?}\"}" }
@@ -81,7 +130,10 @@ priv fn mcp_answer(mut p: Page, line: str) -> str
         let params = c.field("params")?
         let name = params.str_or("name", "")?
         let args = params.get_field("arguments")? ?? params
+        let usual = p.timeout_ms
+        if name == "click" || name == "fill" || name == "type" || name == "select" { p.timeout_ms = ACTION_MS }
         let r: Result<str, Error> = try { Result.Ok(mcp_tool(mut p, name, args)?) } catch { e => Result.Err(e) }
+        p.timeout_ms = usual
         let more = ""
         for n in p.news() ?? [] { more.push(",${text_item(n)}") }
         p.accept_dialogs = false

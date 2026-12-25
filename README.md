@@ -72,7 +72,7 @@ Chrome won't start with its sandbox on when it runs as root, which is common in 
 |---|---|
 | `open` | Opens a URL and returns a snapshot |
 | `back` | Goes back one page and returns a snapshot |
-| `snapshot` | Returns the page as short text. A long page comes in parts, and `part` picks one |
+| `snapshot` | Returns the page as short text. A long page comes in parts, and `part` picks one. `find` returns only the lines near some text |
 | `click` | Clicks an element |
 | `fill` | Replaces the text in a field |
 | `type` | Types into a field one key at a time |
@@ -111,6 +111,7 @@ await page.close();
 - A page only handles events while a command is running, so a dialog or network rule can wait until the next command.
 - Snapshot refs are the only targets that reach into iframes and shadow DOM. The other kinds search the main page.
 - An element inside an iframe that is scaled or rotated with CSS can't be clicked.
+- Some sites block automated browsers or ask for proof that you're human. Red Cell doesn't try to get around that.
 - An agent can't switch tabs yet.
 - Downloads are blocked, and the agent is told when a page tries one.
 - There are no contexts, cookies, uploads or tracing yet.

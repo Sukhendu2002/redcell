@@ -58,6 +58,7 @@ priv fn cookbook(mut p: Page)
     need(p.title()? == "Plum tart", "the recipe title")?
     need(p.inner_text("#parts", 0)?.contains("pastry"), "the ingredients")?
     p.go_back()?
+    need(p.wait_load(p.timeout_ms)?, "the earlier page loads")?
     p.click("role:button:Keep recipe")?
     need(p.evaluate("window.kept")? == "\"plum tart\"", "kept")?
 }

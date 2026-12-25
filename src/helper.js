@@ -1,7 +1,7 @@
 (()=>{if(window.__rc)return;
 const refs=[],ids=new WeakMap();
 const shown=e=>e.checkVisibility?e.checkVisibility({visibilityProperty:true}):e.getClientRects().length>0;
-const RSEL={button:'button,input[type=button],input[type=submit],input[type=reset],summary',link:'a[href]',textbox:'textarea,input:not([type]),input[type=text],input[type=email],input[type=search],input[type=url],input[type=tel],input[type=password]',checkbox:'input[type=checkbox]',radio:'input[type=radio]',combobox:'select',heading:'h1,h2,h3,h4,h5,h6'};
+const RSEL={button:'button,input[type=button],input[type=submit],input[type=reset],summary',link:'a[href]',textbox:'textarea,input:not([type]),input[type=text],input[type=email],input[type=search],input[type=url],input[type=tel],input[type=password]',checkbox:'input[type=checkbox]',radio:'input[type=radio]',searchbox:'input[type=search]',combobox:'select',select:'select',heading:'h1,h2,h3,h4,h5,h6'};
 const has=(a,b)=>(a||'').replace(/\s+/g,' ').toLowerCase().includes(b.toLowerCase());
 const find=t=>{const m=/^(role|text|label|placeholder):(.*)$/s.exec(t);
  const ref=/^@?(?:f\d+)?e(\d+)$/.exec(t);if(ref){const e=refs[ref[1]];if(!e||!e.isConnected)throw Error('stale ref '+t+': take a new snapshot');return[e]}
@@ -13,7 +13,8 @@ const find=t=>{const m=/^(role|text|label|placeholder):(.*)$/s.exec(t);
  if(m[1]==='label')return[...new Set([...[...document.querySelectorAll('label')].filter(l=>l.control&&has(l.textContent,v)).map(l=>l.control),...[...document.querySelectorAll('[aria-label]')].filter(e=>has(e.getAttribute('aria-label'),v))])];
  const w=document.createTreeWalker(document.body,4),out=new Set();let n;
  while(n=w.nextNode())if(has(n.data,v)&&!/^(SCRIPT|STYLE)$/.test(n.parentNode.tagName))out.add(n.parentNode);return[...out]};
-const moving=e=>document.getAnimations().filter(a=>a.playState==='running'&&a.effect&&a.effect.target&&a.effect.target.contains(e));
+// Animations tied to scrolling stay pending until someone scrolls, so only timed ones count.
+const moving=e=>document.getAnimations().filter(a=>a.playState==='running'&&a.timeline instanceof DocumentTimeline&&a.effect&&a.effect.target&&a.effect.target.contains(e));
 const inside=(e,n)=>{for(;n;n=n.parentNode||n.host)if(n===e)return true;return false};
 const hit=(x,y)=>{let h=document.elementFromPoint(x,y);while(h&&h.shadowRoot){const n=h.shadowRoot.elementFromPoint(x,y);if(!n||n===h)break;h=n}return h};
 const kinds=['pointerdown','mousedown','pointerup','mouseup','click'];let want=null,bad=false,seen=false;
@@ -40,24 +41,28 @@ const act=(t,mode,ms)=>new Promise((ok,no)=>{const end=performance.now()+ms;let 
 const cut=(s,n)=>{s=(s||'').replace(/\s+/g,' ').trim();return s.length>n?s.slice(0,n)+'…':s};
 const ROLE={A:'link',BUTTON:'button',SELECT:'select',TEXTAREA:'textbox',SUMMARY:'button'};
 const TYPE={checkbox:'checkbox',radio:'radio',button:'button',submit:'button',reset:'button',image:'button',range:'slider',file:'file'};
-const name=e=>{const l=e.getAttribute('aria-labelledby');return cut(e.getAttribute('aria-label')||(l&&l.split(/\s+/).map(i=>(document.getElementById(i)||{}).textContent||'').join(' '))||(e.labels&&e.labels[0]&&e.labels[0].textContent)||(/^(INPUT|SELECT|TEXTAREA)$/.test(e.tagName)?'':e.innerText)||e.alt||e.placeholder||e.title||(e.tagName==='INPUT'&&TYPE[e.type]==='button'&&e.value)||e.name||'',80)};
+// Icon links and buttons often have their only name on something inside them.
+const inner=e=>{const i=e.querySelector('img[alt]:not([alt=""]),svg title,[aria-label],[title]');return i&&(i.alt||i.getAttribute('aria-label')||i.getAttribute('title')||i.textContent)};
+const name=e=>{const l=e.getAttribute('aria-labelledby');return cut(e.getAttribute('aria-label')||(l&&l.split(/\s+/).map(i=>(document.getElementById(i)||{}).textContent||'').join(' '))||(e.labels&&e.labels[0]&&e.labels[0].textContent)||(/^(INPUT|SELECT|TEXTAREA)$/.test(e.tagName)?'':(e.innerText||'').trim())||e.alt||e.placeholder||e.title||(e.tagName==='INPUT'&&TYPE[e.type]==='button'&&e.value)||e.name||inner(e)||(e.href&&e.getAttribute('href'))||'',80)};
 const snap=(f='')=>{const out=[(f?'Inside iframe '+f+': ':'# ')+cut(document.title,100),location.href.slice(0,200)];let text='';
- const flush=()=>{const t=cut(text,300);if(t)out.push(t);text=''};
- const walk=n=>{for(const c of(n.shadowRoot||n).childNodes){if(out.length>2e4)return;
+ const flush=()=>{const t=cut(text,2000);if(!/^[|,.;:()[\]·•/]*$/.test(t.replace(/ /g,'')))out.push(t);text=''};
+ const walk=(n,ptr)=>{for(const c of n.shadowRoot?n.shadowRoot.childNodes:n.tagName==='SLOT'&&n.assignedNodes().length?n.assignedNodes():n.childNodes){if(out.length>2e4)return;
   if(c.nodeType===3){text+=c.data;continue}if(c.nodeType!==1||/^(SCRIPT|STYLE|NOSCRIPT|TEMPLATE|HEAD|SVG)$/i.test(c.tagName))continue;
   if(c.checkVisibility&&!c.checkVisibility({visibilityProperty:true})&&getComputedStyle(c).display!=='contents')continue;
-  const g=c.tagName,h=/^H([1-6])$/.exec(g);
-  const role=c.getAttribute('role')||(g==='INPUT'?TYPE[c.type]||'textbox':g==='A'&&!c.href?'':ROLE[g])||(c.isContentEditable&&!n.isContentEditable?'textbox':'');
-  if(/^(link|button|select|textbox|checkbox|radio|slider|file|tab|menuitem|option|switch|combobox|searchbox)$/.test(role)){flush();
+  const g=c.tagName,h=/^H([1-6])$/.exec(g),st=getComputedStyle(c),point=st.cursor==='pointer';
+  let role=c.getAttribute('role')||(g==='INPUT'?TYPE[c.type]||'textbox':g==='A'&&!c.href?'':ROLE[g])||(c.isContentEditable&&!n.isContentEditable?'textbox':'');
+  // Scripts can make anything a button, and a hand pointer is the usual sign.
+  if((point&&!ptr||g==='A'&&!c.href&&!c.name&&!c.id)&&!/^(link|button|tab|option)$/.test(role)&&!/^(LABEL|INPUT|SELECT|TEXTAREA|IFRAME)$/.test(g)&&!c.querySelector('a[href],button,input,select,textarea,label,iframe,[role]')&&name(c)&&(c.innerText||'').length<=300)role='clickable';
+  if(/^(clickable|link|button|select|textbox|checkbox|radio|slider|file|tab|menuitem|option|switch|combobox|searchbox)$/.test(role)){flush();
    let i=ids.get(c);if(!i){i=refs.length||1;refs[i]=c;ids.set(c,i)}
-   let s=f+'e'+i+' '+role+' '+name(c);
+   let s=f+'e'+i+' '+role+' '+(role==='clickable'&&cut(c.innerText,300)||name(c));
    if(g==='SELECT')s+=' = '+cut(c.selectedOptions[0]&&c.selectedOptions[0].text,40);
    else if(role==='textbox'&&c.value)s+=' = '+(c.type==='password'?'***':cut(c.value,80));
    if(c.checked||c.getAttribute('aria-checked')==='true')s+=' [checked]';if(c.matches(':disabled'))s+=' [disabled]';
    out.push(s);continue}
   if(g==='IFRAME'){flush();out.push('iframe '+name(c));continue}
   if(h){flush();out.push('#'.repeat(+h[1])+' '+cut(c.innerText,150));if(!c.querySelector('a,button'))continue}
-  const block=!/^inline/.test(getComputedStyle(c).display);if(block)flush();walk(c);if(block)flush()}};
+  const block=!/^inline/.test(st.display);if(block)flush();walk(c,point);if(block)flush()}};
  if(document.body)walk(document.body);flush();if(f&&out.length<3)return'';if(out.length>2e4)out.push('… cut short: the page has more');return out.join('\n')};
 const until=(ms,f,what)=>new Promise((ok,no)=>{const end=performance.now()+ms;const t=()=>{try{const v=f();if(v!==undefined)return ok(v);if(performance.now()>end)return no(Error('timeout waiting for '+what()));next(t)}catch(x){no(x)}};t()});
 const one=t=>{const a=find(t);if(a.length>1)throw Error('strict mode: '+a.length+' elements match '+t);return a[0]};

@@ -498,12 +498,25 @@ priv fn Page.wait_batch(mut p: Page, first: u64, last: u64)
 /// Opens `url` and waits for its `load` event.
 pub fn Page.goto(mut p: Page, url: str)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    p.navigate(url)?
+    if !p.wait_load(p.timeout_ms)? { fail Error.Timeout { what: "waiting for the page to load" } }
+}
+
+/// Waits up to `ms` milliseconds for the page's `load` event, and returns whether it came.
+pub fn Page.wait_load(mut p: Page, ms: u64) -> bool
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let deadline = std.sys.Clock.now() + ms * 1_000_000
+    while !p.loaded { let _ = p.pump(deadline, "waiting for the page to load") catch { Error.Timeout { .. } => return false, _ => ? } }
+    true
+}
+
+/// Opens `url` without waiting for it to load.
+pub fn Page.navigate(mut p: Page, url: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
     p.loaded = false
     let reply = p.call("Page.navigate", "{\"url\":${quote(url)}}")?
     let bad = try { std.json.Cursor.new(reply).field("result")?.str_or("errorText", "")? } catch { _ => "" }
     if bad.len() > 0 { fail Error.Protocol { method: "Page.navigate", reply: bad } }
-    let deadline = std.sys.Clock.now() + p.timeout_ms * 1_000_000
-    while !p.loaded { let _ = p.pump(deadline, "waiting for the page to load")? }
 }
 
 /// Waits up to 5 seconds for a page that the last action started to load.
@@ -960,7 +973,7 @@ pub fn Page.wait_for(mut p: Page, target: str, want: bool)
     let _ = p.help(target, "wait(${quote(target)},$want,${p.budget()})")?
 }
 
-/// Goes back in history and waits for the page to load.
+/// Goes back in history. Follow it with `Page.wait_load`.
 pub fn Page.go_back(mut p: Page)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
     let h = p.call("Page.getNavigationHistory", "{}")?
@@ -974,6 +987,4 @@ pub fn Page.go_back(mut p: Page)
     if id == std.u64.MAX { fail Error.Script { why: "there is no earlier page" } }
     p.loaded = false
     let _ = p.call("Page.navigateToHistoryEntry", "{\"entryId\":$id}")?
-    let deadline = std.sys.Clock.now() + p.timeout_ms * 1_000_000
-    while !p.loaded { let _ = p.pump(deadline, "waiting for the page to load")? }
 }

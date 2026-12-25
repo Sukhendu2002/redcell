@@ -26,12 +26,24 @@ const pages = {
     <iframe width=300 height=100 src="${home}leaf"></iframe>`,
   '/leaf': '<title>Leaf</title><button onclick="this.textContent=\'clicked \'+event.isTrusted">Leaf button</button>',
   '/around': () => `<title>Around</title><script>document.write('<iframe src="'+location.search.slice(1)+'link"></iframe>')</script>`,
+  // Things found on real sites.
+  '/real': `<title>Real</title><style>@keyframes k{to{opacity:.9}} nav{animation:k linear;animation-timeline:scroll(self)} .p{cursor:pointer}</style>
+    <nav><button onclick="this.textContent='Went'">Scroll linked</button></nav>
+    <a href=/1><div title=upvote>&nbsp;</div></a> | <a href=/2><img alt=Logo></a> (<a href=/3><svg><title>Star</title></svg></a>) <a href=/some/page></a>
+    <div class=p onclick="this.textContent='Picked'"><b>Pick</b> me</div><div class=p><a href=/4>Inner link</a></div><label class=p>Agree <input type=checkbox></label>
+    <a title=Forward onclick="this.title='Gone'"></a><a name=anchor></a><x-card><button>Slotted</button> and text</x-card>
+    <script>document.querySelector('x-card').attachShadow({mode:'open'}).innerHTML='<h2>Card</h2><slot></slot><slot name=none>Default</slot>'</script>
+    <input type=search aria-label=Find><p>${'long words '.repeat(100)}the end of it</p>`,
+  '/blank': `<script>setTimeout(()=>location='/filled',700)</script>`,
+  '/filled': '<title>Filled</title><h1>Here at last</h1>',
+  '/hangs': '<title>Hangs</title><h1>Ready to read</h1><img src=/never>',
   '/link': '<title>Link</title><a href=/slow>Next</a>',
   '/covered': () => `<title>Covered</title><script>document.write('<iframe src="'+location.search.slice(1)+'leaf" style="position:absolute;left:0;top:0"></iframe>')</script>
     <div id=cover onpointerdown="document.title='hit'" style="position:absolute;left:0;top:0;width:900px;height:600px"></div>`,
 };
 const handle = (request, response) => {
   if (request.url === '/empty') return response.writeHead(204).end();
+  if (request.url === '/never') return;
   if (request.url === '/file') return response.writeHead(200, { 'content-disposition': 'attachment' }).end('data');
   response.setHeader('content-type', 'text/html');
   const page = pages[request.url.split('?')[0]] ?? '<title>Other</title>';
@@ -148,6 +160,28 @@ for (let i = 0; i < 2000; i++) assert.equal(all.join('\n').split(`\nLine ${i} of
 assert.equal(await works('click', { target: /(e\d+) button The end$/.exec(all.at(-1))[1] }), 'ok');
 await refuses('snapshot', { part: parts + 1 }, /only \d+ parts/);
 await refuses('snapshot', { part: 'two' }, /number/);
+
+// A search finds lines anywhere on a long page, with the lines around them.
+assert.equal(await works('snapshot', { find: 'line 1234 OF' }), `# Long\n${home}long\n…\n` + [1232, 1233, 1234, 1235, 1236].map(i => `Line ${i} of the report`).join('\n') + '\n…');
+assert.match(await works('snapshot', { find: 'no such words' }), /^Nothing on the page contains "no such words"/);
+
+const real = await works('open', { url: home + 'real' });
+for (const line of ['link upvote', 'link Logo', 'link Star', 'link /some/page', 'clickable Pick me', 'link Inner link', 'checkbox Agree', 'clickable Forward', 'button Slotted']) assert.match(real, new RegExp(`\\ne\\d+ ${line}\\n`));
+assert.doesNotMatch(real, /\n[|()]\n|clickable (Inner|Agree)/);
+assert.match(real, /the end of it/);
+assert.match(real, /## Card\n.*Slotted\nand text\nDefault\n/);
+assert.doesNotMatch(real, /anchor/);
+assert.match(await works('open', { url: home + 'blank' }), /Here at last/);
+await works('open', { url: home + 'real' });
+for (const name of ['Scroll linked', 'Pick me']) assert.equal(await works('click', { target: new RegExp(`(e\\d+) \\w+ ${name}`).exec(real)[1] }), 'ok');
+assert.match(await works('snapshot'), /button Went[^]*clickable Picked/);
+assert.equal(await works('fill', { target: 'role:searchbox:Find', text: 'x' }), 'ok');
+let since = performance.now();
+await refuses('click', { target: '#missing' }, /not found/);
+assert.ok(performance.now() - since < 12000, 'a missing element is reported soon');
+since = performance.now();
+assert.match(await works('open', { url: home + 'hangs' }), /Ready to read[^]*The page is still loading/);
+assert.ok(performance.now() - since < 17000, 'a page that never finishes loading can still be used');
 
 // Every kind of iframe works like the rest of the page.
 await works('open', { url: home + 'frames' });

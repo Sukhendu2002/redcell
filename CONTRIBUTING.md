@@ -14,7 +14,7 @@ New to Blood? Run `blood guide` and `blood guide language`. `blood guide traps` 
 ./scripts/test.sh
 ```
 
-It builds Red Cell and runs every check in about 30 seconds, using a separate Chrome with its own temporary profile. Ports 8123 and 8124 must be free. If Chrome isn't in the usual place, set `REDCELL_CHROME`.
+It builds Red Cell and runs every check in about a minute, using a separate Chrome with its own temporary profile. Ports 8123 and 8124 must be free. If Chrome isn't in the usual place, set `REDCELL_CHROME`.
 
 While you work, these are quicker (the first needs `REDCELL_CHROME` set):
 
