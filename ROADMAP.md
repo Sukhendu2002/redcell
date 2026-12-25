@@ -6,9 +6,8 @@ This is the order we plan to work in, not a promise. There are no dates. What wo
 
 ## Next: real work for agents
 
-Done so far: pages keep running between commands, so a dialog or an iframe is handled as soon as it appears.
+Done so far: pages keep running between commands, and agents can list, switch and close tabs.
 
-- **Tabs.** List, switch and close tabs, including ones a page opens.
 - **Separate sessions.** Keep cookies and logins apart in one browser.
 - **Stay logged in.** Save cookies and site storage, and load them again later.
 - **Limits.** Let the person running an agent choose which sites it can open, and turn off `evaluate`.

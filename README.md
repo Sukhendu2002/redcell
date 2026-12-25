@@ -70,7 +70,7 @@ Chrome won't start with its sandbox on when it runs as root, which is common in 
 
 | Tool | What it does |
 |---|---|
-| `open` | Opens a URL and returns a snapshot |
+| `open` | Opens a URL and returns a snapshot. `new_tab` keeps the current page open |
 | `back` | Goes back one page and returns a snapshot |
 | `snapshot` | Returns the page as short text. A long page comes in parts, and `part` picks one. `find` returns only the lines near some text |
 | `click` | Clicks an element |
@@ -79,10 +79,11 @@ Chrome won't start with its sandbox on when it runs as root, which is common in 
 | `press` | Presses one key, such as Enter |
 | `select` | Picks an option in a dropdown |
 | `wait` | Waits for an element to appear or go away |
+| `tabs` | Lists the open tabs, switches to one or closes it |
 | `screenshot` | Returns a PNG of the visible page |
 | `evaluate` | Runs JavaScript and returns JSON |
 
-Each action also tells the agent what changed: the new page's title and address, a dialog that was answered, or a new tab. Dialogs are cancelled unless the agent sets `accept` on a `click` or `press`. It doesn't send a new snapshot unless asked, which saves tokens.
+Each action also tells the agent what changed: the new page's title and address, a dialog that was answered, or a tab that opened or closed. Dialogs are cancelled unless the agent sets `accept` on a `click` or `press`. It doesn't send a new snapshot unless asked, which saves tokens.
 
 ### From Node.js
 
@@ -112,7 +113,6 @@ await page.close();
 - Snapshot refs are the only targets that reach into iframes and shadow DOM. The other kinds search the main page.
 - An element inside an iframe that is scaled or rotated with CSS can't be clicked.
 - Some sites block automated browsers or ask for proof that you're human. Red Cell doesn't try to get around that.
-- An agent can't switch tabs yet.
 - Downloads are blocked, and the agent is told when a page tries one.
 - There are no contexts, cookies, uploads or tracing yet.
 - Pages can detect the helper script (`window.__rc`).

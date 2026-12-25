@@ -10,6 +10,8 @@ pub enum Error {
     Script { why: str },
     BadReply { what: str },
     Usage { why: str },
+    /// The tab in use closed. Another one is in use now, if there is one.
+    TabClosed,
 }
 
 impl std.Show for Error {
@@ -22,6 +24,7 @@ impl std.Show for Error {
             Error.Script { why } => { s.push("page script threw: "); s.push(why) },
             Error.BadReply { what } => { s.push("unexpected reply to "); s.push(what) },
             Error.Usage { why } => s.push(why),
+            Error.TabClosed => s.push("the tab closed"),
         }
     }
 }
@@ -68,30 +71,49 @@ priv struct Frame {
     id: str
 }
 
-/// One tab, with its own connection, so tabs can be driven from separate tasks.
+/// One tab.
+priv struct Tab {
+    /// What the agent calls it. The first is 1, and a number is never used again.
+    number: u64
+    target: str
+    session: str = ""
+    /// The target of the tab that opened it.
+    opener: str = ""
+    loaded: bool = false
+    crashed: bool = false
+    closed: bool = false
+    children: Vec<Child> = []
+    /// The iframes that snapshots of this page have shown. `f1` is the first.
+    frames: Vec<Frame> = []
+    /// The iframe last acted in, or the main page.
+    acted: Frame
+    /// Whether the page is loading, and whether its address changed since the last `news`.
+    loading: bool = false
+    moved: bool = false
+}
+
+/// A connection to the browser and the tab it drives. Separate ones can be used from separate tasks.
+/// After `follow_tabs` it also looks after the tabs its pages open, and can switch to them.
 pub struct Page {
     priv ws: http.WsConn
     priv ready: std.sys.Poller
-    priv target: str
-    priv session: str
     priv next_id: u64
-    priv loaded: bool
-    priv crashed: bool
     pub timeout_ms: u64
     priv routes: Vec<Route>
-    priv children: Vec<Child>
-    /// The iframes that snapshots of this page have shown. `f1` is the first.
-    priv frames: Vec<Frame>
-    /// The iframe last acted in, or the main page.
-    priv acted: Frame
+    /// The tab in use, and the rest.
+    priv tab: Tab
+    priv others: Vec<Tab>
+    priv last_number: u64
+    priv following: bool
+    /// Addresses of tabs a page has asked for that haven't been attached yet.
+    priv opening: Vec<str>
     /// Messages of the dialogs that were answered automatically, and whether that is with OK.
     pub dialogs: Vec<str>
     pub accept_dialogs: bool
-    /// Whether the page is loading, and whether its address changed since the last `news`.
-    priv loading: bool
-    priv moved: bool
-    /// New tabs and downloads since the last `news`, one sentence each.
+    /// New tabs, closed tabs and downloads since the last `news`, one sentence each.
     priv notes: Vec<str>
+    /// The number of the tab in use if it closed since the last `news`, or 0.
+    priv lost_tab: u64
 }
 
 /// Encodes `s` as a JSON string, which is also a valid JavaScript string.
@@ -209,6 +231,7 @@ priv fn dial_once(addr: std.sys.SocketAddr, host: str, path: str) -> Link
     Link { ws, ready }
 }
 
+priv const CRASHED: str = "the page crashed. Open a page in a new tab to go on"
 /// How many dialogs, tabs and downloads to report at once. A page can make them endlessly.
 priv const MAX_NEWS: u64 = 20
 
@@ -274,8 +297,8 @@ pub fn Page.open(url: str, timeout_ms: u64) -> Page
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
     let Link { ws, ready } = dial(url)?
     let p = Page {
-        ws, ready, target: "", session: "", next_id: 0, loaded: false, crashed: false, timeout_ms,
-        routes: [], children: [], frames: [], acted: Frame { session: "", id: "" }, dialogs: [], accept_dialogs: false, loading: false, moved: false, notes: [],
+        ws, ready, next_id: 0, timeout_ms, routes: [], tab: blank_tab(1, ""), others: [], last_number: 1,
+        following: false, opening: [], dialogs: [], accept_dialogs: false, notes: [], lost_tab: 0,
     }
     let ready: Result<(), Error> = try { Result.Ok(p.attach()?) } catch { e => Result.Err(e) }
     match move ready {
@@ -288,7 +311,7 @@ pub fn Page.open(url: str, timeout_ms: u64) -> Page
 }
 
 priv fn Page.drop_connection(move p: Page) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
-    let Page { ws, ready, target: _, session: _, next_id: _, loaded: _, crashed: _, timeout_ms: _, routes: _, children: _, frames: _, acted: _, dialogs: _, accept_dialogs: _, loading: _, moved: _, notes: _ } = move p
+    let Page { ws, ready, next_id: _, timeout_ms: _, routes: _, tab: _, others: _, last_number: _, following: _, opening: _, dialogs: _, accept_dialogs: _, notes: _, lost_tab: _ } = move p
     ws.abort()
     close_queue(mut ready)
 }
@@ -296,8 +319,8 @@ priv fn Page.drop_connection(move p: Page) needs { std.sys.Net, std.sys.Poll, st
 /// Closes the tab.
 pub fn Page.close(move p: Page) needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
     p.timeout_ms = 2000
-    let target = p.target.clone()
-    p.session = ""
+    let target = p.tab.target.clone()
+    p.tab.session = ""
     let _ = (try p.call("Target.closeTarget", "{\"targetId\":${quote(target)}}")).ok()
     p.drop_connection()
 }
@@ -305,14 +328,27 @@ pub fn Page.close(move p: Page) needs { std.sys.Net, std.sys.Poll, std.sys.Clock
 priv fn Page.attach(mut p: Page)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
     let made = p.call("Target.createTarget", "{\"url\":\"about:blank\"}")?
-    p.target = result_str(made, "targetId")?
-    let att = p.call("Target.attachToTarget", "{\"targetId\":${quote(p.target)},\"flatten\":true}")?
-    p.session = result_str(att, "sessionId")?
-    let _ = p.call("Page.enable", "{}")?
-    let _ = p.call("Inspector.enable", "{}")?
-    let _ = p.call("Page.addScriptToEvaluateOnNewDocument", "{\"source\":${quote(HELPER)}}")?
-    let _ = p.call("Target.setAutoAttach", auto_attach(false))?
-    let _ = p.evaluate(HELPER)?
+    p.tab.target = result_str(made, "targetId")?
+    let att = p.call("Target.attachToTarget", "{\"targetId\":${quote(p.tab.target)},\"flatten\":true}")?
+    p.tab.session = result_str(att, "sessionId")?
+    let session = p.tab.session.clone()
+    p.equip(session)?
+    let _ = p.evaluate("1")?
+}
+
+/// Turns on what Red Cell needs in a new tab or cross-site iframe, without waiting for the answers.
+priv fn Page.equip(mut p: Page, session: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let _ = p.send_to(session, "Page.enable", "{}")?
+    let _ = p.send_to(session, "Inspector.enable", "{}")?
+    let _ = p.send_to(session, "Page.addScriptToEvaluateOnNewDocument", "{\"source\":${quote(HELPER)}}")?
+    let _ = p.send_to(session, "Target.setAutoAttach", auto_attach(p.routes.len() > 0))?
+    let _ = p.send_to(session, "Runtime.evaluate", "{\"expression\":${quote(HELPER)}}")?
+    if p.routes.len() > 0 { let _ = p.send_to(session, "Fetch.enable", "{}")? }
+}
+
+priv fn blank_tab(number: u64, target: str) -> Tab {
+    Tab { number, target: target.clone(), acted: Frame { session: "", id: "" } }
 }
 
 /// Attaches to cross-site iframes. Pausing them until their network rules are in place slows every
@@ -343,6 +379,8 @@ priv struct Incoming {
 /// Sends a command to `session` without waiting, and returns its id.
 priv fn Page.send_to(mut p: Page, session: str, method: str, params: str) -> u64
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    // Only the browser itself still answers, so other tabs can be listed, opened and closed.
+    if p.tab.crashed && session.len() > 0 { fail Error.Transport { why: CRASHED } }
     p.next_id += 1
     let id = p.next_id
     let msg = "{\"id\":$id,\"method\":\"$method\",\"params\":$params"
@@ -358,7 +396,7 @@ priv fn Page.send_to(mut p: Page, session: str, method: str, params: str) -> u64
 
 pub fn Page.send(mut p: Page, method: str, params: str) -> u64
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
-    let session = p.session.clone()
+    let session = p.tab.session.clone()
     p.send_to(session, method, params)?
 }
 
@@ -366,7 +404,6 @@ pub fn Page.send(mut p: Page, method: str, params: str) -> u64
 /// answered while a command is waiting.
 priv fn Page.pump(mut p: Page, deadline: u64, what: str) -> Incoming
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
-    if p.crashed { fail Error.Transport { why: "the page crashed" } }
     let ev = p.ws.next_event(deadline) catch {
         e => {
             if std.sys.Clock.now() >= deadline { fail Error.Timeout { what: what.clone() } }
@@ -384,7 +421,11 @@ priv fn Page.pump(mut p: Page, deadline: u64, what: str) -> Incoming
             } catch {
                 _ => fail Error.BadReply { what: what.clone() },
             }
-            if id == 0 { p.on_event(method, session, t)? }
+            if id == 0 {
+                let before = p.tab.crashed
+                p.on_event(method, session, t)?
+                if p.tab.crashed && !before { fail Error.Transport { why: CRASHED } }
+            }
             Incoming { id, failed, text: t }
         },
         .Some(http.WsEvent.Closed(_)) => fail Error.Transport { why: "the browser closed the connection" },
@@ -405,58 +446,130 @@ priv fn param(msg: str, a: str, b: str) -> str {
 /// Whether an event is about the main page or the iframe last acted in.
 priv fn Page.watches(p: Page, msg: str) -> bool {
     let id = param(msg, "frameId", "")
-    id == p.target || id == p.acted.id
+    id == p.tab.target || id == p.tab.acted.id
 }
 
+/// Sends an event to the tab it belongs to.
 priv fn Page.on_event(mut p: Page, method: str, session: str, msg: str)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    if session.is_empty() { p.on_tab_event(method, msg)?; return }
+    let at = p.others.len()
+    if !has_session(p.tab, session) {
+        let i: u64 = 0
+        while i < p.others.len() { if has_session(p.others[i], session) { at = i }; i += 1 }
+    }
+    if at == p.others.len() { p.on_page_event(method, session, msg)?; return }
+    // The handler only knows the tab in use, so this one takes its place for a moment.
+    std.mem.swap(mut p.tab, mut p.others[at])
+    let done: Result<(), Error> = try { Result.Ok(p.on_page_event(method, session, msg)?) } catch { e => Result.Err(e) }
+    std.mem.swap(mut p.tab, mut p.others[at])
+    if done is .Err(e) { fail e }
+}
+
+priv fn has_session(t: Tab, session: str) -> bool {
+    if t.session == session { return true }
+    for c in t.children { if c.session == session { return true } }
+    false
+}
+
+/// Handles tabs that open and close.
+priv fn Page.on_tab_event(mut p: Page, method: str, msg: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    if method == "Target.targetCreated" {
+        let opener = param(msg, "targetInfo", "openerId")
+        let ours = opener.len() > 0 && opener == p.tab.target
+        for t in p.others { if opener.len() > 0 && t.target == opener { ours = true } }
+        if ours && param(msg, "targetInfo", "type") == "page" {
+            p.last_number += 1
+            let tab = blank_tab(p.last_number, param(msg, "targetInfo", "targetId"))
+            tab.opener = opener
+            let _ = p.send_to("", "Target.attachToTarget", "{\"targetId\":${quote(tab.target)},\"flatten\":true}")?
+            p.others.push(tab)
+        }
+    } else if method == "Target.attachedToTarget" {
+        let target = param(msg, "targetInfo", "targetId")
+        let session = param(msg, "sessionId", "")
+        let number: u64 = 0
+        for t in mut p.others { if t.target == target && t.session.is_empty() { t.session = session.clone(); number = t.number } }
+        if number == 0 { return }
+        p.equip(session)?
+        // Chrome puts a new tab in front, and slows down the ones behind it.
+        let front = p.tab.session.clone()
+        let _ = p.send_to(front, "Page.bringToFront", "{}")?
+        let url = if p.opening.len() > 0 { p.opening.remove(0) ?? "" } else { "" }
+        p.note("The page opened tab $number: $url To use it, call tabs with tab $number.")
+    } else if method == "Target.detachedFromTarget" {
+        let gone = param(msg, "sessionId", "")
+        if gone == p.tab.session { p.leave_tab()? }
+        for t in p.others { if t.session == gone { p.note("Tab ${t.number} closed.") } }
+        p.others.retain { t => t.session != gone }
+    }
+}
+
+/// Goes on in another tab after the one in use closed: the one that opened it, or else the newest.
+priv fn Page.leave_tab(mut p: Page)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    p.lost_tab = p.tab.number
+    p.tab.closed = true
+    if p.others.len() == 0 { fail Error.TabClosed }
+    let next = p.others.len() - 1
+    let i: u64 = 0
+    while i < p.others.len() { if p.others[i].target == p.tab.opener { next = i }; i += 1 }
+    std.mem.swap(mut p.tab, mut p.others[next])
+    p.others.retain { t => !t.closed }
+    let front = p.tab.session.clone()
+    let _ = p.send_to(front, "Page.bringToFront", "{}")?
+    fail Error.TabClosed
+}
+
+/// Keeps a sentence for `news`. A page can make them endlessly, so there is a limit.
+priv fn Page.note(mut p: Page, s: str) { if p.notes.len() < MAX_NEWS { p.notes.push(s.clone()) } }
+
+priv fn Page.on_page_event(mut p: Page, method: str, session: str, msg: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
     if method == "Page.loadEventFired" {
-        if session == p.session { p.loaded = true }
+        if session == p.tab.session { p.tab.loaded = true }
     } else if method == "Page.frameRequestedNavigation" {
         // Loading starts a few milliseconds after this, which can be too late for `settle`.
-        if p.watches(msg) && param(msg, "disposition", "") == "currentTab" { p.loading = true }
+        if p.watches(msg) && param(msg, "disposition", "") == "currentTab" { p.tab.loading = true }
     } else if method == "Page.frameStartedLoading" {
-        if p.watches(msg) { p.loading = true }
+        if p.watches(msg) { p.tab.loading = true }
     } else if method == "Page.frameStoppedLoading" {
-        if p.watches(msg) { p.loading = false }
+        if p.watches(msg) { p.tab.loading = false }
     } else if method == "Page.navigatedWithinDocument" {
-        if param(msg, "frameId", "") == p.target { p.moved = true }
+        if param(msg, "frameId", "") == p.tab.target { p.tab.moved = true }
     } else if method == "Page.frameNavigated" {
-        if param(msg, "frame", "id") == p.target { p.moved = true; p.frames.clear() }
+        if param(msg, "frame", "id") == p.tab.target { p.tab.moved = true; p.tab.frames.clear() }
     } else if method == "Page.windowOpen" {
-        if p.notes.len() < MAX_NEWS { p.notes.push("The page opened ${param(msg, "url", "")} in a new tab. Red Cell can't use other tabs yet, so open that address to see it.") }
+        if p.following { p.opening.push(param(msg, "url", "")) }
     } else if method == "Page.downloadWillBegin" {
-        if p.notes.len() < MAX_NEWS { p.notes.push("Blocked a download: ${param(msg, "suggestedFilename", "")} from ${param(msg, "url", "")} Red Cell can't download files yet.") }
+        p.note("Blocked a download: ${param(msg, "suggestedFilename", "")} from ${param(msg, "url", "")} Red Cell can't download files yet.")
     } else if method == "Page.javascriptDialogOpening" {
         if p.dialogs.len() < MAX_NEWS { p.dialogs.push(param(msg, "message", "")) }
         // Saying OK to a prompt keeps the text it suggests.
         let text = param(msg, "defaultPrompt", "")
         let _ = p.send_to(session, "Page.handleJavaScriptDialog", "{\"accept\":${p.accept_dialogs},\"promptText\":${quote(text)}}")?
     } else if method == "Inspector.targetCrashed" {
-        if session == p.session { p.crashed = true; fail Error.Transport { why: "the page crashed" } }
+        if session == p.tab.session { p.tab.crashed = true }
     } else if method == "Fetch.requestPaused" {
         p.on_request(session, msg)?
     } else if method == "Target.attachedToTarget" {
         let child = param(msg, "sessionId", "")
         if param(msg, "targetInfo", "type") == "iframe" {
-            p.children.push(Child { session: child.clone(), parent: session.clone(), parent_frame: param(msg, "targetInfo", "parentFrameId"), frame: param(msg, "targetInfo", "targetId"), url: param(msg, "targetInfo", "url") })
+            p.tab.children.push(Child { session: child.clone(), parent: session.clone(), parent_frame: param(msg, "targetInfo", "parentFrameId"), frame: param(msg, "targetInfo", "targetId"), url: param(msg, "targetInfo", "url") })
             // Otherwise the tab counts as hidden once another opens, and clicks don't reach this iframe.
             // Tabs without one stay as they are, because drawing every tab makes many at once slower.
             let _ = p.send("Emulation.setFocusEmulationEnabled", "{\"enabled\":true}")?
-            let _ = p.send_to(child, "Page.enable", "{}")?
-            let _ = p.send_to(child, "Page.addScriptToEvaluateOnNewDocument", "{\"source\":${quote(HELPER)}}")?
-            let _ = p.send_to(child, "Target.setAutoAttach", auto_attach(p.routes.len() > 0))?
-            let _ = p.send_to(child, "Runtime.evaluate", "{\"expression\":${quote(HELPER)}}")?
-            if p.routes.len() > 0 { let _ = p.send_to(child, "Fetch.enable", "{}")? }
+            p.equip(child)?
         }
         let _ = p.send_to(child, "Runtime.runIfWaitingForDebugger", "{}")?
     } else if method == "Target.detachedFromTarget" {
         let gone = param(msg, "sessionId", "")
-        p.children.retain { c => c.session != gone }
+        p.tab.children.retain { c => c.session != gone }
     } else if method == "Target.targetInfoChanged" {
         let id = param(msg, "targetInfo", "targetId")
         let url = param(msg, "targetInfo", "url")
-        for c in mut p.children { if c.frame == id { c.url = url.clone() } }
+        for c in mut p.tab.children { if c.frame == id { c.url = url.clone() } }
     }
 }
 
@@ -550,7 +663,7 @@ pub fn Page.idle_until_input(mut p: Page)
 priv fn Page.drain(mut p: Page, ms: u64)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
     let deadline = std.sys.Clock.now() + ms * 1_000_000
-    loop { let _ = p.pump(deadline, "events") catch { Error.Timeout { .. } => return, _ => ? } }
+    loop { let _ = p.pump(deadline, "events") catch { Error.Timeout { .. } => return, Error.TabClosed => continue, _ => ? } }
 }
 
 /// Waits for the replies to commands `first..=last`, all of which must succeed.
@@ -578,14 +691,14 @@ pub fn Page.goto(mut p: Page, url: str)
 pub fn Page.wait_load(mut p: Page, ms: u64) -> bool
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
     let deadline = std.sys.Clock.now() + ms * 1_000_000
-    while !p.loaded { let _ = p.pump(deadline, "waiting for the page to load") catch { Error.Timeout { .. } => return false, _ => ? } }
+    while !p.tab.loaded { let _ = p.pump(deadline, "waiting for the page to load") catch { Error.Timeout { .. } => return false, _ => ? } }
     true
 }
 
 /// Opens `url` without waiting for it to load.
 pub fn Page.navigate(mut p: Page, url: str)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
-    p.loaded = false
+    p.tab.loaded = false
     let reply = p.call("Page.navigate", "{\"url\":${quote(url)}}")?
     let bad = try { std.json.Cursor.new(reply).field("result")?.str_or("errorText", "")? } catch { _ => "" }
     if bad.len() > 0 { fail Error.Protocol { method: "Page.navigate", reply: bad } }
@@ -595,14 +708,19 @@ pub fn Page.navigate(mut p: Page, url: str)
 pub fn Page.settle(mut p: Page)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
     // Chrome announces a new page before it answers this. The answer is lost if the page goes away.
-    if p.acted.session != p.session && p.acted.session.len() > 0 {
-        let session = p.acted.session.clone()
+    if p.tab.acted.session != p.tab.session && p.tab.acted.session.len() > 0 {
+        let session = p.tab.acted.session.clone()
         let _ = p.evaluate_in(session, 0, "1") catch { Error.Protocol { .. } => "", _ => ? }
     }
     let _ = p.evaluate("1") catch { Error.Protocol { .. } => "", _ => ? }
     let deadline = std.sys.Clock.now() + 5_000_000_000
-    while p.loading {
+    while p.tab.loading {
         let _ = p.pump(deadline, "settle") catch { Error.Timeout { .. } => return, _ => ? }
+    }
+    // Chrome says a page wants a new tab a few milliseconds before the tab is there.
+    let soon = std.sys.Clock.now() + 1_000_000_000
+    while p.opening.len() > 0 {
+        let _ = p.pump(soon, "settle") catch { Error.Timeout { .. } => { p.opening.clear(); return }, _ => ? }
     }
 }
 
@@ -611,11 +729,17 @@ pub fn Page.settle(mut p: Page)
 pub fn Page.news(mut p: Page) -> Vec<str>
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
     let out: Vec<str> = []
-    if p.moved {
-        p.moved = false
+    if p.lost_tab > 0 {
+        let lost = "Tab ${p.lost_tab} closed."
+        p.lost_tab = 0
+        p.tab.moved = false
+        out.push(if p.tab.closed { "$lost It was the last one, so open a page to go on." } else { "$lost Now on tab ${p.tab.number}: ${json_text(p.evaluate("location.href")?)?}" })
+    }
+    if p.tab.moved {
+        p.tab.moved = false
         out.push(json_text(p.evaluate("'Now at \"'+document.title+'\" '+location.href")?)?)
     }
-    if p.loading { out.push("The page is still loading.") }
+    if p.tab.loading { out.push("The page is still loading.") }
     for d in p.dialogs {
         out.push(if p.accept_dialogs { "Said OK to a dialog: $d" } else { "Cancelled a dialog: $d To say OK, repeat this with accept set to true." })
     }
@@ -625,10 +749,96 @@ pub fn Page.news(mut p: Page) -> Vec<str>
     out
 }
 
+/// Looks after the tabs that pages open from now on, so `use_tab` can switch to them.
+pub fn Page.follow_tabs(mut p: Page)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    p.following = true
+    let id = p.send_to("", "Target.setDiscoverTargets", "{\"discover\":true}")?
+    let _ = p.wait(id, "Target.setDiscoverTargets")?
+}
+
+priv fn Page.tab_numbers(p: Page) -> Vec<u64> {
+    let all: Vec<u64> = [p.tab.number]
+    for t in p.others { all.push(t.number) }
+    all.sort()
+    all
+}
+
+/// The open tabs, one line each: number, title and address.
+pub fn Page.list_tabs(mut p: Page) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let id = p.send_to("", "Target.getTargets", "{}")?
+    let reply = p.wait(id, "Target.getTargets")?
+    let out = ""
+    for n in p.tab_numbers() {
+        let target = p.tab.target.clone()
+        for t in p.others { if t.number == n { target = t.target.clone() } }
+        if out.len() > 0 { out.push("\n") }
+        out.push("$n ${target_line(reply, target) ?? ""}${if n == p.tab.number { " (current)" } else { "" }}")
+    }
+    out
+}
+
+/// A target's title and address, from a `Target.getTargets` reply.
+priv fn target_line(reply: str, target: str) -> str fails { std.json.Bad } {
+    let list = std.json.Cursor.new(reply).field("result")?.field("targetInfos")?
+    while list.next_elem()? is .Some(t) {
+        if t.str_or("targetId", "")? == target { return "\"${t.str_or("title", "")?}\" ${t.str_or("url", "")?}" }
+    }
+    ""
+}
+
+/// Switches to tab `n`.
+pub fn Page.use_tab(mut p: Page, n: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    if n != p.tab.number {
+        let at = p.find_tab(n)?
+        std.mem.swap(mut p.tab, mut p.others[at])
+    }
+    let _ = p.call("Page.bringToFront", "{}")?
+    // It may have finished loading before Red Cell started listening to it.
+    if p.evaluate("document.readyState")? == "\"complete\"" { p.tab.loaded = true }
+}
+
+/// Where tab `n` is in `others`.
+priv fn Page.find_tab(p: Page, n: u64) -> u64 fails { Error } {
+    let i: u64 = 0
+    while i < p.others.len() {
+        if p.others[i].number == n { return i }
+        i += 1
+    }
+    let all = ""
+    for t in p.tab_numbers() { all.push(if all.is_empty() { "$t" } else { ", $t" }) }
+    fail Error.Usage { why: "there is no tab $n. The open tabs are $all" }
+}
+
+/// Closes tab `n`. If it's the one in use, goes on in another.
+pub fn Page.close_tab(mut p: Page, n: u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let target = if n == p.tab.number { p.tab.target.clone() } else { p.others[p.find_tab(n)?].target.clone() }
+    let _ = p.send_to("", "Target.closeTarget", "{\"targetId\":${quote(target)}}")?
+    let deadline = std.sys.Clock.now() + p.timeout_ms * 1_000_000
+    loop {
+        if p.tab.number == n && p.tab.closed { return }
+        if p.tab.number != n { let _ = p.find_tab(n) catch { _ => return } }
+        // The agent asked for this, so it isn't news.
+        let _ = p.pump(deadline, "closing tab $n") catch { Error.TabClosed => { p.lost_tab = 0; return }, _ => ? }
+    }
+}
+
+/// Opens an empty tab and switches to it.
+pub fn Page.new_tab(mut p: Page)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    p.last_number += 1
+    let old = std.mem.replace(mut p.tab, blank_tab(p.last_number, ""))
+    if !old.closed { p.others.push(old) }
+    p.attach()?
+}
+
 /// Runs a JavaScript expression, awaits it if it is a promise, and returns its value as JSON.
 pub fn Page.evaluate(mut p: Page, expression: str) -> str
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
-    let session = p.session.clone()
+    let session = p.tab.session.clone()
     p.evaluate_in(session, 0, expression)?
 }
 
@@ -698,13 +908,13 @@ priv fn Page.place(mut p: Page, target: str) -> Place
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
     let n = frame_number(target)
     if n == 0 {
-        p.acted = Frame { session: p.session.clone(), id: p.target.clone() }
-        return Place { session: p.session.clone(), frame: p.target.clone(), context: 0 }
+        p.tab.acted = Frame { session: p.tab.session.clone(), id: p.tab.target.clone() }
+        return Place { session: p.tab.session.clone(), frame: p.tab.target.clone(), context: 0 }
     }
     let stale = "stale ref $target: take a new snapshot"
-    if n > p.frames.len() { fail Error.Usage { why: stale } }
-    p.acted = Frame { session: p.frames[n - 1].session.clone(), id: p.frames[n - 1].id.clone() }
-    let (session, id) = (p.acted.session.clone(), p.acted.id.clone())
+    if n > p.tab.frames.len() { fail Error.Usage { why: stale } }
+    p.tab.acted = Frame { session: p.tab.frames[n - 1].session.clone(), id: p.tab.frames[n - 1].id.clone() }
+    let (session, id) = (p.tab.acted.session.clone(), p.tab.acted.id.clone())
     p.enter(session, id) catch { Error.Protocol { .. } => fail Error.Usage { why: stale }, _ => ? }
 }
 
@@ -742,7 +952,7 @@ priv fn Page.child(mut p: Page, url_part: str) -> (str, str)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
     let deadline = std.sys.Clock.now() + p.timeout_ms * 1_000_000
     loop {
-        for c in p.children { if c.url.contains(url_part) { return (c.session.clone(), c.frame.clone()) } }
+        for c in p.tab.children { if c.url.contains(url_part) { return (c.session.clone(), c.frame.clone()) } }
         let _ = p.pump(deadline, "waiting for the iframe $url_part")?
     }
 }
@@ -751,7 +961,7 @@ priv fn Page.child(mut p: Page, url_part: str) -> (str, str)
 priv fn Page.owner(mut p: Page, session: str, frame: str) -> (str, u64)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
     let outer = session.clone()
-    for c in p.children { if c.frame == frame { outer = c.parent.clone() } }
+    for c in p.tab.children { if c.frame == frame { outer = c.parent.clone() } }
     let id = p.send_to(outer, "DOM.getFrameOwner", "{\"frameId\":\"$frame\"}")?
     let node = result_u64(p.wait(id, "DOM.getFrameOwner")?, "backendNodeId")?
     (outer, node)
@@ -781,8 +991,8 @@ priv fn Page.locate(mut p: Page, at: Place, left: f64, top: f64) -> (f64, f64)
         let hit = p.wait(id, "DOM.getNodeForLocation")?
         let clear = if outer == session { result_str(hit, "frameId")? == frame } else { result_u64(hit, "backendNodeId")? == node }
         if !clear { fail Error.Usage { why: "covered by another element" } }
-        if outer == p.session { return (x, y) }
-        for c in p.children { if c.session == outer { frame = c.frame.clone() } }
+        if outer == p.tab.session { return (x, y) }
+        for c in p.tab.children { if c.session == outer { frame = c.frame.clone() } }
         session = outer
     }
 }
@@ -801,7 +1011,7 @@ priv fn Page.click_in(mut p: Page, at: Place, target: str)
         } catch {
             _ => fail Error.BadReply { what: "click" },
         }
-        if at.frame != p.target {
+        if at.frame != p.tab.target {
             // The page around a cross-site iframe may still be scrolling to it, so this can fail at first.
             let spot: Option<(f64, f64)> = try { .Some(p.locate(at, x, y)?) } catch {
                 Error.Usage { .. } => .None,
@@ -855,18 +1065,18 @@ pub fn Page.snapshot(mut p: Page) -> str
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
     let text = json_text(p.evaluate("__rc.snap()")?)?
     // The text starts with the title and address, so `news` needn't repeat them.
-    p.moved = false
+    p.tab.moved = false
     if !text.contains("\niframe") { return text }
     let shown: Vec<Frame> = []
-    let main = p.session.clone()
+    let main = p.tab.session.clone()
     let tree = p.call("Page.getFrameTree", "{}")?
     p.add_frames(main, tree, mut shown)?
     // An iframe's own cross-site iframes come after it, so each one's parent was looked at first.
     let i: u64 = 0
-    while i < p.children.len() {
-        let (session, frame, parent) = (p.children[i].session.clone(), p.children[i].frame.clone(), p.children[i].parent_frame.clone())
+    while i < p.tab.children.len() {
+        let (session, frame, parent) = (p.tab.children[i].session.clone(), p.tab.children[i].frame.clone(), p.tab.children[i].parent_frame.clone())
         i += 1
-        let within = parent == p.target
+        let within = parent == p.tab.target
         for f in shown { if f.id == parent { within = true } }
         if !within || !p.is_shown(session, frame)? { continue }
         shown.push(Frame { session: session.clone(), id: frame })
@@ -877,11 +1087,11 @@ pub fn Page.snapshot(mut p: Page) -> str
     for f in shown {
         let n: u64 = 0
         let count: u64 = 0
-        for g in mut p.frames {
+        for g in mut p.tab.frames {
             count += 1
             if g.id == f.id { n = count; g.session = f.session.clone() }
         }
-        if n == 0 { p.frames.push(Frame { session: f.session.clone(), id: f.id.clone() }); n = count + 1 }
+        if n == 0 { p.tab.frames.push(Frame { session: f.session.clone(), id: f.id.clone() }); n = count + 1 }
         // An iframe can go away while this looks at it.
         let more: Result<str, Error> = try {
             let at = p.enter(f.session, f.id)?
@@ -904,7 +1114,7 @@ priv fn Page.add_frames(mut p: Page, session: str, tree: str, mut shown: Vec<Fra
         _ => fail Error.BadReply { what: "Page.getFrameTree" },
     }
     for (id, parent) in found {
-        let within = parent == p.target
+        let within = parent == p.tab.target
         for f in shown { if f.id == parent { within = true } }
         if within && p.is_shown(session, id)? { shown.push(Frame { session: session.clone(), id: id.clone() }) }
     }
@@ -1057,6 +1267,6 @@ pub fn Page.go_back(mut p: Page)
         _ => fail Error.BadReply { what: "Page.getNavigationHistory" },
     }
     if id == std.u64.MAX { fail Error.Script { why: "there is no earlier page" } }
-    p.loaded = false
+    p.tab.loaded = false
     let _ = p.call("Page.navigateToHistoryEntry", "{\"entryId\":$id}")?
 }

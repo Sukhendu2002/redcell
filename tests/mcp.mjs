@@ -36,6 +36,10 @@ const pages = {
     <input type=search aria-label=Find><p>${'long words '.repeat(100)}the end of it</p>`,
   '/blank': `<script>setTimeout(()=>location='/filled',700)</script>`,
   '/filled': '<title>Filled</title><h1>Here at last</h1>',
+  '/tabs': `<title>Tabs</title><a href=/leaf target=_blank>Plain</a> <a href=/closer target=_blank rel=opener>Closer</a>
+    <button onclick="window.open('/noisy')">Noisy</button><p id=told>nothing</p><button onclick="told.textContent='pressed'">Press</button>`,
+  '/closer': `<title>Closer</title><button onclick="opener.told.textContent='told by the tab';window.close()">Finish</button><button onclick="setTimeout(()=>window.close(),300)">Finish later</button>`,
+  '/noisy': '<title>Noisy</title><script>alert("early");document.title="Noise over"</script><h1>Quiet now</h1>',
   '/list': '<title>List</title>' + ['First', 'Second'].map(name => `<h3>${name}</h3><p>Status<p>Open<p>Number<p>Opened by ${name}`).join(''),
   '/hangs': '<title>Hangs</title><h1>Ready to read</h1><img src=/never>',
   '/link': '<title>Link</title><a href=/slow>Next</a>',
@@ -87,7 +91,7 @@ const refuses = async (name, args, why) => {
 const about = await send('initialize', { protocolVersion: '2025-06-18' });
 assert.match(about.instructions, /role:button:Save/);
 const { tools } = await send('tools/list');
-assert.deepEqual(tools.map(t => t.name), ['open', 'back', 'snapshot', 'click', 'fill', 'type', 'press', 'select', 'wait', 'screenshot', 'evaluate']);
+assert.deepEqual(tools.map(t => t.name), ['open', 'back', 'snapshot', 'click', 'fill', 'type', 'press', 'select', 'wait', 'tabs', 'screenshot', 'evaluate']);
 
 // Nothing changed, so there is nothing to report.
 assert.match(await works('open', { url: home }), /# Home/);
@@ -111,7 +115,7 @@ assert.equal(await works('click', { target: 'role:button:Ask', accept: true }), 
 assert.equal(await works('evaluate', { expression: 'window.answer' }), 'true');
 // Saying OK lasts for one action.
 assert.match(await works('click', { target: 'role:button:Ask' }), /Cancelled/);
-assert.match(await works('click', { target: 'text:Other tab' }), /opened .*\/other in a new tab/);
+assert.match(await works('click', { target: 'text:Other tab' }), /opened tab 2: .*\/other\b/);
 assert.equal(await works('fill', { target: 'label:City', text: 'Oslo' }), 'ok');
 
 assert.equal(await works('type', { target: 'label:City', text: 'Bergen' }), 'ok');
@@ -164,6 +168,60 @@ await works('evaluate', { expression: "window.asking = setInterval(() => confirm
 await new Promise(done => setTimeout(done, 1000));
 const flood = (await works('evaluate', { expression: 'clearInterval(asking)' })).split('Again?').length - 1;
 assert.ok(flood > 5 && flood <= 20, `${flood} dialogs reported`);
+
+// Tabs: a page's own, and ones the agent opens.
+await works('open', { url: home + 'tabs' });
+const tabList = async () => (await works('tabs')).split('\n');
+const tabNumber = text => /opened tab (\d+)/.exec(text)[1] | 0;
+while ((await tabList()).length > 1) await works('tabs', { tab: +/^(\d+)/.exec((await tabList()).find(line => !line.endsWith('(current)')))[1], close: true });
+const [first1] = await tabList();
+assert.match(first1, new RegExp(`^1 "Tabs" ${home}tabs \\(current\\)$`));
+const plain = tabNumber(await works('click', { target: 'text:Plain' }));
+assert.match(await works('snapshot'), /^# Tabs/, 'the agent stays where it was');
+assert.match(await works('tabs', { tab: plain }), /^# Leaf\n[^]*button Leaf button/);
+assert.equal(await works('click', { target: 'role:button:Leaf' }), 'ok');
+assert.match(await works('snapshot'), /clicked true/);
+assert.deepEqual(await tabList(), [`1 "Tabs" ${home}tabs`, `${plain} "Leaf" ${home}leaf (current)`]);
+assert.match(await works('tabs', { tab: 1 }), /^# Tabs/);
+assert.equal(await works('click', { target: 'role:button:Press' }), 'ok');
+assert.match(await works('snapshot'), /pressed/);
+// An alert in one tab doesn't stop the one that opened it.
+const noisy = await works('click', { target: 'role:button:Noisy' });
+assert.match(await works('snapshot'), /^# Tabs/);
+assert.match(await works('tabs', { tab: tabNumber(noisy) }), /^# Noise over\n[^]*Quiet now/);
+await refuses('tabs', { tab: 99 }, /no tab 99.*1, \d/);
+// Closing the current tab goes back to the one that opened it, and says so.
+assert.match(await works('tabs', { tab: tabNumber(noisy), close: true }), /^# Tabs/);
+let closer = tabNumber(await works('click', { target: 'text:Closer' }));
+await works('tabs', { tab: closer });
+const finish = /(e\d+) button Finish\n/.exec(await works('snapshot'))[1];
+assert.match(await works('click', { target: finish }), new RegExp(`^ok\\nTab ${closer} closed\\. Now on tab 1: ${home}tabs`));
+assert.match(await works('snapshot'), /^# Tabs[^]*told by the tab/);
+// A tab that closes between commands never leaves the next click to land on another page.
+closer = tabNumber(await works('click', { target: 'text:Closer' }));
+await works('tabs', { tab: closer });
+await works('click', { target: 'text:Finish later' });
+await new Promise(done => setTimeout(done, 800));
+await refuses('click', { target: 'role:button:Press' }, new RegExp(`Tab ${closer} closed before this, so this wasn't done\\.\\nTab ${closer} closed. Now on tab 1`));
+assert.match(await works('snapshot'), /told by the tab/);
+assert.equal(await works('click', { target: 'role:button:Press' }), 'ok');
+// The agent can open its own, and closing the last one leaves an empty tab to go on from.
+assert.match(await works('open', { url: home + 'large', new_tab: true }), /^# Large/);
+assert.match(await works('tabs', { tab: 1 }), /^# Tabs[^]*pressed/);
+while ((await tabList()).length > 1) await works('tabs', { tab: +/^(\d+)/.exec((await tabList()).at(-1))[1], close: true });
+await works('tabs', { tab: 1, close: true });
+assert.equal((await tabList()).length, 1);
+assert.match(await works('open', { url: home + 'large' }), /^# Large/);
+
+// A crashed page can be left behind for a new tab, which works in full.
+// Chrome calls this page load aborted, and reports the crash a little later.
+await refuses('open', { url: 'chrome://crash' }, /ERR_ABORTED|crashed/);
+await refuses('snapshot', {}, /crashed. Open a page in a new tab/);
+assert.match(await works('tabs'), /\(current\)/);
+assert.match(await works('open', { url: home + 'form', new_tab: true }), /^# Form/);
+await works('evaluate', { expression: "setTimeout(() => { confirm('Still there?'); fetch('/after-crash') }, 100); 1" });
+await new Promise(done => setTimeout(done, 800));
+assert.ok(asked.includes('/after-crash'), 'the new tab is looked after between commands');
 
 // A long page comes in parts, and any part can be read.
 const start1 = await works('open', { url: home + 'long' });

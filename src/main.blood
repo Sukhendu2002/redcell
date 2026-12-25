@@ -28,6 +28,7 @@ priv fn run(a: Vec<str>) -> str
     if verb == "mcp" {
         let p = Page.open(b.endpoint(), 30_000)?
         defer p.close()
+        p.follow_tabs()?
         mcp_loop(mut p) catch { e => fail Error.Transport { why: "$e" } }
         return ""
     }
