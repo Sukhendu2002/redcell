@@ -6,8 +6,8 @@ Please don't open a public issue. Use **Report a vulnerability** in this reposit
 
 Red Cell is experimental, so only the latest code on `main` gets fixes.
 
-## Known risk
+## Known risks
 
-Red Cell starts Chrome with `--no-sandbox`, so a malicious page that exploits Chrome could reach your computer. Only open pages you trust, or run Red Cell in a container or virtual machine.
+Chrome's sandbox is on by default. `REDCELL_NO_SANDBOX=1` turns it off, and then a malicious page that exploits Chrome could reach everything Red Cell's user can. Only use it in a container or virtual machine, with pages you trust.
 
 An agent using the MCP server can open any URL and run JavaScript in the page. Text on a page can also try to mislead the agent.

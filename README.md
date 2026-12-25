@@ -5,8 +5,6 @@ Browser automation for AI agents, written in [Blood](https://github.com/anomalyc
 Red Cell drives Chrome over the DevTools Protocol. It has a built-in MCP server, so an agent can open pages, read them as short text snapshots, click and type.
 
 > **Early and experimental.** Blood is pre-alpha and Red Cell's API will change.
->
-> **Only open pages you trust.** Chrome currently starts with `--no-sandbox`.
 
 - [Features](#features)
 - [Quick start](#quick-start)
@@ -47,6 +45,10 @@ export REDCELL_CHROME="/Applications/Google Chrome.app/Contents/MacOS/Google Chr
 # Linux
 export REDCELL_CHROME=/usr/bin/google-chrome
 ```
+
+### Docker and root
+
+Chrome won't start with its sandbox on when it runs as root, which is common in containers. If you can't use a normal user, set `REDCELL_NO_SANDBOX=1`, and then only open pages you trust.
 
 ## Use it
 

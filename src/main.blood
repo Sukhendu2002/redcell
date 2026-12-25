@@ -1,5 +1,5 @@
 /// `redcell bench N | features SITE OTHER | tabs N ROUNDS | soak N | crash | mcp`, with
-/// `REDCELL_CHROME` naming the browser.
+/// `REDCELL_CHROME` naming the browser. `REDCELL_NO_SANDBOX=1` turns Chrome's sandbox off.
 namespace redcell
 
 pub fn main() -> u8
@@ -21,7 +21,8 @@ priv fn run(a: Vec<str>) -> str
     needs { std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio, std.sys.TlsRoots, http.HostLookup, std.tasks.Tasks }
     fails { Error } {
     let exe = std.sys.Env.var("REDCELL_CHROME") ?? "/usr/bin/google-chrome"
-    let b = Browser.launch(LaunchOptions { executable: exe, profile_dir: "/tmp/redcell-${std.sys.Clock.now()}" })?
+    let sandbox = (std.sys.Env.var("REDCELL_NO_SANDBOX") ?? "") != "1"
+    let b = Browser.launch(LaunchOptions { executable: exe, profile_dir: "/tmp/redcell-${std.sys.Clock.now()}", sandbox })?
     defer b.close()
     let verb = if a.len() > 0 { a[0].clone() } else { "bench" }
     if verb == "mcp" {

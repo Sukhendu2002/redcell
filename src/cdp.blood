@@ -29,6 +29,8 @@ pub struct LaunchOptions {
     pub executable: str
     pub profile_dir: str
     pub timeout_ms: u64 = 30_000
+    /// Turning this off lets a malicious page that exploits Chrome reach the computer.
+    pub sandbox: bool = true
 }
 
 /// A running browser. Close it with `Browser.close`.
@@ -84,7 +86,7 @@ priv fn read_port_file(path: str) -> Option<str> needs { std.sys.Fs } {
 priv fn spawn_browser(o: LaunchOptions) -> std.sys.IoChild needs { std.sys.Process } fails { Error } {
     let cmd = std.sys.command(o.executable)
     for a in [
-        "--headless=new", "--no-sandbox", "--remote-debugging-port=0", "--no-first-run", "--no-default-browser-check",
+        "--headless=new", "--remote-debugging-port=0", "--no-first-run", "--no-default-browser-check",
         "--disable-extensions", "--disable-component-extensions-with-background-pages", "--disable-default-apps",
         "--disable-background-networking", "--disable-component-update", "--disable-sync", "--disable-breakpad",
         "--disable-client-side-phishing-detection", "--disable-field-trial-config", "--metrics-recording-only",
@@ -97,6 +99,7 @@ priv fn spawn_browser(o: LaunchOptions) -> std.sys.IoChild needs { std.sys.Proce
     ] {
         std.sys.arg(mut cmd, a)
     }
+    if !o.sandbox { std.sys.arg(mut cmd, "--no-sandbox") }
     std.sys.arg(mut cmd, "--user-data-dir=${o.profile_dir}")
     std.sys.arg(mut cmd, "about:blank")
     let opts = std.sys.SpawnOptions {
@@ -112,7 +115,7 @@ priv fn wait_endpoint(o: LaunchOptions) -> str needs { std.sys.Fs, std.sys.Clock
         if read_port_file(path) is .Some(url) { return url.clone() }
         std.time.sleep(std.time.millis(2))
     }
-    fail Error.Timeout { what: "waiting for the browser to start" }
+    fail Error.Timeout { what: "waiting for the browser to start. As root or in a container, Chrome may need REDCELL_NO_SANDBOX=1" }
 }
 
 priv fn dial(url: str) -> http.WsConn
