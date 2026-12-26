@@ -1,6 +1,7 @@
 /// `redcell bench N | features SITE OTHER | tabs N ROUNDS | soak N | crash | mcp | serve`, with
 /// `REDCELL_CHROME` naming the browser. `REDCELL_NO_SANDBOX=1` turns Chrome's sandbox off.
-/// `REDCELL_BROWSER` makes `mcp` use the browser whose address `serve` printed.
+/// `REDCELL_BROWSER` makes `mcp` use the browser whose address `serve` printed, and
+/// `REDCELL_LOGINS` names the folder it may keep logins in.
 namespace redcell
 
 pub fn main() -> u8
@@ -38,12 +39,12 @@ priv fn num(a: Vec<str>, i: u64, fallback: u64) -> u64 {
 }
 
 /// Answers one agent, in a session that no other agent on this browser shares.
-priv fn run_agent(url: str) -> str
+priv fn run_agent(url: str, logins: str) -> str
     needs { std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio } fails { Error } {
     let p = Page.open_private(url, 30_000)?
     defer p.close()
     p.follow_tabs()?
-    mcp_loop(mut p) catch { e => fail Error.Transport { why: "$e" } }
+    mcp_loop(mut p, logins) catch { e => fail Error.Transport { why: "$e" } }
     ""
 }
 
@@ -53,11 +54,12 @@ priv fn run(a: Vec<str>) -> str
     let exe = std.sys.Env.var("REDCELL_CHROME") ?? "/usr/bin/google-chrome"
     let sandbox = (std.sys.Env.var("REDCELL_NO_SANDBOX") ?? "") != "1"
     let verb = if a.len() > 0 { a[0].clone() } else { "bench" }
+    let logins = std.sys.Env.var("REDCELL_LOGINS") ?? ""
     let shared = std.sys.Env.var("REDCELL_BROWSER") ?? ""
-    if verb == "mcp" && shared.len() > 0 { return run_agent(shared)? }
+    if verb == "mcp" && shared.len() > 0 { return run_agent(shared, logins)? }
     let b = Browser.launch(LaunchOptions { executable: exe, profile_dir: "/tmp/redcell-${std.sys.Clock.now()}", sandbox })?
     defer b.close()
-    if verb == "mcp" { return run_agent(b.endpoint())? }
+    if verb == "mcp" { return run_agent(b.endpoint(), logins)? }
     if verb == "serve" {
         std.sys.Stdio.write_out("${b.endpoint()}\n") catch { e => fail Error.Transport { why: "$e" } }
         let p = Page.open(b.endpoint(), 30_000)?

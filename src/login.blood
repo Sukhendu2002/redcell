@@ -1,0 +1,110 @@
+/// Saves a session's logins to a file and loads them again. The file has the same form as Playwright's
+/// storage state: cookies, and what each site keeps in localStorage.
+namespace redcell
+
+/// Values that aren't valid Unicode can't be written as JSON, so they are left out.
+priv const READ_STORAGE: str = "Object.entries(localStorage).filter(e => e.every(s => s.isWellFormed())).map(([name, value]) => ({ name, value }))"
+
+/// Saves the logins of the session in use to `path`, readable only by this user. Returns how many
+/// cookies and sites with storage it saved. Fails if there is nothing to save.
+pub fn Page.save_login(mut p: Page, path: str) -> (u64, u64)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs } fails { Error } {
+    let context = p.tab.context.clone()
+    let reply = p.browser_call("Storage.getCookies", if context.is_empty() { "{}" } else { "{\"browserContextId\":${quote(context)}}" })?
+    let (cookies, count) = saved_cookies(reply) catch { _ => fail Error.BadReply { what: "Storage.getCookies" } }
+    let origins: Vec<str> = []
+    let scripts: Vec<str> = []
+    for v in p.visited { if v.context == context { origins.push(v.origin.clone()); scripts.push(READ_STORAGE.clone()) } }
+    let stored = p.on_blank_pages(origins, scripts)?
+    let sites = ""
+    let kept: u64 = 0
+    let i: u64 = 0
+    while i < stored.len() {
+        if stored[i] != "[]" {
+            sites.push("${if kept > 0 { "," } else { "" }}\n{\"origin\":${quote(origins[i])},\"localStorage\":${stored[i]}}")
+            kept += 1
+        }
+        i += 1
+    }
+    if count == 0 && kept == 0 { fail Error.Usage { why: "this session has no cookies or stored data to save yet" } }
+    write_private(path, "{\"cookies\":[$cookies],\n\"origins\":[$sites]}\n") catch { e => fail Error.Usage { why: "couldn't save the login: $e" } }
+    (count, kept)
+}
+
+/// Adds the logins saved in `path` to the session in use. Pages that are already open don't change
+/// until they load again.
+pub fn Page.load_login(mut p: Page, path: str)
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs } fails { Error } {
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { kind, path: _ } => fail Error.Usage { why: "couldn't read $path: $kind" },
+        std.Malformed { .. } => fail Error.Usage { why: "$path isn't a saved login" },
+    }
+    let origins: Vec<str> = []
+    let scripts: Vec<str> = []
+    let cookies = read_login(text, mut origins, mut scripts) catch { _ => fail Error.Usage { why: "$path isn't a saved login" } }
+    let context = p.tab.context.clone()
+    let place = if context.is_empty() { "" } else { ",\"browserContextId\":${quote(context)}" }
+    let _ = p.browser_call("Storage.setCookies", "{\"cookies\":[$cookies]$place}")?
+    let _ = p.on_blank_pages(origins, scripts)?
+}
+
+/// Turns Chrome's cookies into the file's, and counts them.
+priv fn saved_cookies(reply: str) -> (str, u64) fails { std.json.Bad } {
+    let list = std.json.Cursor.new(reply).field("result")?.field("cookies")?
+    let out = ""
+    let n: u64 = 0
+    while list.next_elem()? is .Some(c) {
+        if n > 0 { out.push(",") }
+        n += 1
+        out.push("\n{\"name\":${quote(c.str_or("name", "")?)},\"value\":${quote(c.str_or("value", "")?)},\"domain\":${quote(c.str_or("domain", "")?)},\"path\":${quote(c.str_or("path", "/")?)}")
+        out.push(",\"expires\":${c.f64_or("expires", -1.0)?},\"httpOnly\":${c.bool_or("httpOnly", false)?},\"secure\":${c.bool_or("secure", false)?}")
+        // Lax is what Chrome assumes when a site doesn't say.
+        out.push(",\"sameSite\":${quote(c.str_or("sameSite", "Lax")?)}")
+        if c.get_field("partitionKey")? is .Some(k) {
+            out.push(",\"partitionKey\":${quote(k.str_or("topLevelSite", "")?)},\"_crHasCrossSiteAncestor\":${k.bool_or("hasCrossSiteAncestor", false)?}")
+        }
+        out.push("}")
+    }
+    (out, n)
+}
+
+/// Returns a file's cookies as Chrome takes them, and adds its sites and the scripts that fill them.
+priv fn read_login(text: str, mut origins: Vec<str>, mut scripts: Vec<str>) -> str fails { std.json.Bad } {
+    let file = std.json.Cursor.new(text)
+    let list = file.field("cookies")?
+    let out = ""
+    while list.next_elem()? is .Some(c) {
+        if out.len() > 0 { out.push(",") }
+        out.push("{\"name\":${quote(c.field("name")?.as_str()?)},\"value\":${quote(c.field("value")?.as_str()?)},\"domain\":${quote(c.field("domain")?.as_str()?)},\"path\":${quote(c.str_or("path", "/")?)}")
+        out.push(",\"expires\":${c.f64_or("expires", -1.0)?},\"httpOnly\":${c.bool_or("httpOnly", false)?},\"secure\":${c.bool_or("secure", false)?}")
+        out.push(",\"sameSite\":${quote(c.str_or("sameSite", "Lax")?)}")
+        if c.opt_str("partitionKey")? is .Some(site) {
+            out.push(",\"partitionKey\":{\"topLevelSite\":${quote(site)},\"hasCrossSiteAncestor\":${c.bool_or("_crHasCrossSiteAncestor", false)?}}")
+        }
+        out.push("}")
+    }
+    if file.get_field("origins")? is .Some(found) {
+        let sites = found
+        while sites.next_elem()? is .Some(s) {
+            let items = s.field("localStorage")?
+            let script = ""
+            while items.next_elem()? is .Some(item) {
+                script.push("localStorage.setItem(${quote(item.field("name")?.as_str()?)},${quote(item.field("value")?.as_str()?)});")
+            }
+            origins.push(s.field("origin")?.as_str()?)
+            scripts.push("${script}1")
+        }
+    }
+    out
+}
+
+/// Replaces a file in one step. Nobody else can read it at any point.
+priv fn write_private(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let f = std.sys.AtomicFile.create(path, 0o600)?
+    let wrote = try f.write_all(text)
+    if wrote is .Err(e) {
+        f.abort()
+        fail e
+    }
+    f.commit()?
+}

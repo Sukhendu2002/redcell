@@ -18,6 +18,9 @@ priv const TOOLS: str = r##"{"tools":[
 {"name":"evaluate","description":"Run JavaScript and return JSON.","inputSchema":{"type":"object","properties":{"expression":{"type":"string"}},"required":["expression"]}}
 ]}"##
 
+/// Only offered when the person running Red Cell has chosen a folder for logins.
+priv const LOGIN_TOOL: str = r##",{"name":"login","description":"Save this session's logins under a name, or load saved ones into it. With neither, list the saved names.","inputSchema":{"type":"object","properties":{"save":{"type":"string"},"load":{"type":"string"}}}}"##
+
 /// Some pages never finish loading, but can be used long before that.
 priv const LOAD_MS: u64 = 10_000
 /// How long an action waits for its element, so an agent soon hears about a wrong target.
@@ -47,7 +50,7 @@ priv fn part_of(text: str, n: u64) -> str fails { Error } {
 }
 
 /// Waits for a new page and returns its snapshot. Some sites show a blank page for a second or two
-/// before the real one, so a blank page gets 5 seconds to turn into something.
+/// before the real one, so a blank page gets 5 seconds to turn into something, unless it's about:blank.
 priv fn Page.arrive(mut p: Page) -> str
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
     let _ = p.wait_load(LOAD_MS)?
@@ -55,7 +58,7 @@ priv fn Page.arrive(mut p: Page) -> str
     loop {
         p.settle()?
         let text = p.snapshot() catch { Error.Protocol { .. } => "", _ => ? }
-        if text.lines().len() > 2 || std.sys.Clock.now() >= deadline { return text }
+        if text.lines().len() > 2 || text.ends_with("\nabout:blank") || std.sys.Clock.now() >= deadline { return text }
         p.idle(100)?
     }
 }
@@ -91,13 +94,69 @@ priv fn lines_with(text: str, what: str) -> str {
     out
 }
 
+/// Where the login called `name` is kept. A name can't lead out of the folder.
+priv fn login_path(folder: str, name: str) -> str fails { Error } {
+    let ok = name.len() > 0 && name.len() <= 64
+    let i: u64 = 0
+    while i < name.len() {
+        let c = name.byte(i)
+        if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_') { ok = false }
+        i += 1
+    }
+    if !ok { fail Error.Usage { why: "a login's name can only have letters, digits, - and _" } }
+    "$folder/$name.json"
+}
+
+/// The saved logins' names. Their contents are never shown.
+priv fn login_names(folder: str) -> str needs { std.sys.Fs } {
+    let names: Vec<str> = []
+    for f in std.sys.Fs.list(folder) ?? [] {
+        if f.name.ends_with(".json") && !f.name.starts_with(".") { names.push(f.name[..f.name.len() - 5].clone()) }
+    }
+    names.sort()
+    let out = ""
+    for n in names { out.push(if out.is_empty() { n.clone() } else { ", $n" }) }
+    out
+}
+
+priv fn Page.login(mut p: Page, folder: str, args: std.json.Cursor) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs } fails { Error } {
+    if folder.is_empty() { fail Error.Usage { why: "logins aren't kept here. The person running Red Cell can turn that on with REDCELL_LOGINS" } }
+    let save = args.str_or("save", "") catch { _ => fail Error.Usage { why: "save must be text" } }
+    let load = args.str_or("load", "") catch { _ => fail Error.Usage { why: "load must be text" } }
+    if save.len() > 0 && load.len() > 0 { fail Error.Usage { why: "save and load can't be used together" } }
+    if save.len() > 0 {
+        let path = login_path(folder, save)?
+        std.sys.Fs.make_dir_all(folder) catch { e => fail Error.Usage { why: "couldn't save the login: $e" } }
+        let (cookies, sites) = p.save_login(path)?
+        return "Saved $save. Cookies: $cookies. Sites with stored data: $sites."
+    }
+    let names = login_names(folder)
+    if load.len() > 0 {
+        let path = login_path(folder, load)?
+        if !(std.sys.Fs.exists(path) ?? false) { fail Error.Usage { why: "there is no saved login called $load. ${if names.is_empty() { "None are saved" } else { "The saved ones are $names" }}" } }
+        p.load_login(path)?
+        return "Loaded $load. Open a page to use it."
+    }
+    if names.is_empty() { "No logins are saved." } else { "Saved logins: $names" }
+}
+
+/// Whether an address is on the web. A page can't open the computer's files, only `open` could.
+priv fn is_web(url: str) -> bool {
+    let u = std.text.ascii_upper_str(url)
+    u.starts_with("HTTP://") || u.starts_with("HTTPS://") || u.starts_with("ABOUT:") || u.starts_with("DATA:")
+}
+
 /// Runs one tool and returns its result as an MCP content item.
-priv fn mcp_tool(mut p: Page, name: str, args: std.json.Cursor) -> str
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+priv fn mcp_tool(mut p: Page, logins: str, name: str, args: std.json.Cursor) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs } fails { Error } {
     p.accept_dialogs = args.bool_or("accept", false) ?? false
     // A tab can close by itself between commands. The agent hasn't heard yet, so it means the old page.
     if p.lost_tab > 0 && name != "open" && name != "snapshot" && name != "screenshot" && name != "tabs" {
         fail Error.Usage { why: "Tab ${p.lost_tab} closed before this, so this wasn't done." }
+    }
+    if name == "open" && logins.len() > 0 && !is_web(arg(args, name, "url")?) {
+        fail Error.Usage { why: "only http and https addresses can be opened here, because saved logins are on" }
     }
     let session = args.str_or("session", "") catch { _ => fail Error.Usage { why: "session must be text" } }
     let opened = name == "open" && session.len() > 0 && p.use_session(session)?
@@ -120,6 +179,7 @@ priv fn mcp_tool(mut p: Page, name: str, args: std.json.Cursor) -> str
         let text = p.snapshot()?
         return text_item(part_of(if what.is_empty() { text } else { lines_with(text, what) }, part ?? 1)?)
     }
+    if name == "login" { return text_item(p.login(logins, args)?) }
     if name == "evaluate" { return text_item(p.evaluate(arg(args, name, "expression")?)?) }
     if name == "screenshot" { return "{\"type\":\"image\",\"mimeType\":\"image/png\",\"data\":\"${p.screenshot_base64()?}\"}" }
     if name == "fill" { p.fill(arg(args, name, "target")?, arg(args, name, "text")?)?; return text_item("ok") }
@@ -134,8 +194,8 @@ priv fn mcp_tool(mut p: Page, name: str, args: std.json.Cursor) -> str
 }
 
 /// Answers one JSON-RPC line, or returns "" for a notification.
-priv fn mcp_answer(mut p: Page, line: str) -> str
-    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } {
+priv fn mcp_answer(mut p: Page, logins: str, line: str) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Fs } {
     try {
         let c = std.json.Cursor.new(line)
         let id = if c.get_field("id")? is .Some(v) { std.text.from_utf8_slice(v.raw()?)? } else { return "" }
@@ -145,7 +205,10 @@ priv fn mcp_answer(mut p: Page, line: str) -> str
             let v = c.field("params")?.str_or("protocolVersion", "2025-06-18")?
             return "$head\"result\":{\"protocolVersion\":${quote(v)},\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"redcell\",\"version\":\"0.0.1\"},\"instructions\":${quote(GUIDE)}}}"
         }
-        if method == "tools/list" { return "$head\"result\":${TOOLS.replace("\n", "")}}" }
+        if method == "tools/list" { 
+            let all = if logins.is_empty() { TOOLS } else { TOOLS.replace("\n]}", "$LOGIN_TOOL]}") }
+            return "$head\"result\":${all.replace("\n", "")}}"
+        }
         if method == "ping" { return "$head\"result\":{}}" }
         if method != "tools/call" { return "$head\"error\":{\"code\":-32601,\"message\":\"unknown method\"}}" }
         let params = c.field("params")?
@@ -153,7 +216,7 @@ priv fn mcp_answer(mut p: Page, line: str) -> str
         let args = params.get_field("arguments")? ?? params
         let usual = p.timeout_ms
         if name == "click" || name == "fill" || name == "type" || name == "select" { p.timeout_ms = ACTION_MS }
-        let r: Result<str, Error> = try { Result.Ok(mcp_tool(mut p, name, args)?) } catch { e => Result.Err(e) }
+        let r: Result<str, Error> = try { Result.Ok(mcp_tool(mut p, logins, name, args)?) } catch { e => Result.Err(e) }
         p.timeout_ms = usual
         let more = ""
         for n in p.news() ?? [] { more.push(",${text_item(n)}") }
@@ -169,7 +232,8 @@ priv fn mcp_answer(mut p: Page, line: str) -> str
     }
 }
 
-pub fn mcp_loop(mut p: Page)
+/// Answers an agent until its input ends. `logins` is the folder to keep logins in, or "" for none.
+pub fn mcp_loop(mut p: Page, logins: str)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Stdio, std.sys.Fs } fails { std.sys.IoError } {
     let buf = std.bytes.Bytes.new()
     let done: u64 = 0
@@ -181,7 +245,7 @@ pub fn mcp_loop(mut p: Page)
             let line = std.text.from_utf8_slice(buf.view_of()[from..done]) catch { _ => "" }
             done += 1
             if line.trim().is_empty() { continue }
-            let reply = mcp_answer(mut p, line)
+            let reply = mcp_answer(mut p, logins, line)
             if reply.len() > 0 { std.sys.Stdio.write_out("$reply\n")? }
         } else {
             let rest = buf.view_of()[from..].to_vec()

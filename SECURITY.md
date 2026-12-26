@@ -12,4 +12,6 @@ Chrome's sandbox is on by default. `REDCELL_NO_SANDBOX=1` turns it off, and then
 
 An agent using the MCP server can open any URL and run JavaScript in the page. Text on a page can also try to mislead the agent.
 
+With `REDCELL_LOGINS` set, an agent can use every login in that folder. Whoever can read the files can use those accounts too.
+
 Sessions keep websites' logins apart. They don't protect agents from each other: anything that has the address `redcell serve` prints can control the whole browser.

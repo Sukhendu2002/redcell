@@ -82,8 +82,19 @@ Chrome won't start with its sandbox on when it runs as root, which is common in 
 | `tabs` | Lists the open tabs, switches to one or closes it |
 | `screenshot` | Returns a PNG of the visible page |
 | `evaluate` | Runs JavaScript and returns JSON |
+| `login` | Saves a login or loads a saved one. Only there if you [turn it on](#staying-logged-in) |
 
 Each action also tells the agent what changed: the new page's title and address, a dialog that was answered, or a tab that opened or closed. Dialogs are cancelled unless the agent sets `accept` on a `click` or `press`. It doesn't send a new snapshot unless asked, which saves tokens.
+
+### Staying logged in
+
+Set `REDCELL_LOGINS` to a folder in the agent's `env`, such as `/Users/you/.redcell/logins`. The agent then gets a `login` tool. It saves the current session's cookies and localStorage under a name, and loads them in a later run so it doesn't have to sign in again.
+
+- **A saved login works like a password.** Only your user account can read the files. Keep the folder out of Git, and delete a file when you no longer need it.
+- **The agent never sees what's in a file.** While `REDCELL_LOGINS` is set, it can't open `file:` addresses either. An agent that can also run commands on your computer could still read the files.
+- **Some logins can't be reused.** Sites can end them or tie them to one device, and a few keep them in IndexedDB, which isn't saved.
+
+The files have the same form as Playwright's `storageState`, so each tool can load the other's.
 
 ### Several agents, one browser
 
@@ -126,7 +137,7 @@ await page.close();
 - An element inside an iframe that is scaled or rotated with CSS can't be clicked.
 - Some sites block automated browsers or ask for proof that you're human. Red Cell doesn't try to get around that.
 - Downloads are blocked, and the agent is told when a page tries one.
-- Logins can't be saved for later yet, and there are no uploads or tracing.
+- There are no uploads or tracing yet.
 - Pages can detect the helper script (`window.__rc`).
 - On macOS, Chrome takes about 300 ms to report a crashed tab.
 - Windows, Intel Macs and Linux arm64 are untested.

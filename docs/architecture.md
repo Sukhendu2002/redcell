@@ -16,6 +16,7 @@ MCP client or Node.js
 - **`src/cdp.blood`** has the two main types. `Browser` starts and stops Chrome. `Page` is one tab and holds every action.
 - **`src/helper.js`** is added to every page. It finds elements, waits until they're ready and builds snapshots. `src/helper.blood` is the generated copy that gets compiled in.
 - **`src/mcp.blood`** turns MCP tool calls into `Page` actions.
+- **`src/login.blood`** saves a session's logins to a file and loads them.
 - **`src/lab/`** holds the feature, speed and stress checks.
 
 ## Choices worth knowing
@@ -27,6 +28,7 @@ MCP client or Node.js
 - **Actions report what they caused.** Chrome announces a new page before it answers the next command, so `Page.settle` sends one, waits for any page that is loading, and `Page.news` says what changed.
 - **All of an agent's tabs share one connection**, because a dialog in one tab can freeze the tab that opened it. `Page.on_event` sends each event to the tab it belongs to by swapping that tab in for a moment, so the handlers only ever deal with `p.tab`.
 - **A session is a Chrome browser context.** Chrome deletes it when the connection that made it ends, so an agent that is killed leaves nothing behind in a shared browser. `redcell mcp` always works in one, so it behaves the same in its own Chrome and in one from `redcell serve`.
+- **Site storage is reached through an empty page.** Chrome only gives out a site's localStorage on a page of that site. `Page.on_blank_pages` opens one in a hidden tab and answers the request itself, so the site isn't contacted and none of its code runs. `Page.visited` remembers which sites to look at.
 - **A tab that closes by itself** moves the agent to another one. If that happens between commands, the next action is refused, because it was meant for the old page.
 - **Cross-site iframes are separate targets** in Chrome, so each has its own session. New iframes are only paused while loading if the tab has network rules, because pausing slows every page load.
 - **Every iframe gets its own JavaScript context** named `redcell`, which holds the helper and the refs. Chrome returns the same context each time it's asked, until the iframe loads a new page.

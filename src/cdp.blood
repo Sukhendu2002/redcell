@@ -81,6 +81,8 @@ priv struct Tab {
     opener: str = ""
     /// The Chrome browser context it is in, or "" for the browser's own.
     context: str = ""
+    /// Whether every address shows an empty page here, without asking the site.
+    blank: bool = false
     loaded: bool = false
     crashed: bool = false
     closed: bool = false
@@ -100,6 +102,11 @@ priv struct Session {
     context: str
 }
 
+priv struct Visit {
+    context: str
+    origin: str
+}
+
 /// A connection to the browser and the tab it drives. Separate ones can be used from separate tasks.
 /// After `follow_tabs` it also looks after the tabs its pages open, and can switch to them.
 pub struct Page {
@@ -113,6 +120,8 @@ pub struct Page {
     priv others: Vec<Tab>
     /// The sessions, starting with the first tab's.
     priv sessions: Vec<Session>
+    /// The sites each session has opened, which may have stored something.
+    priv visited: Vec<Visit>
     priv last_number: u64
     priv following: bool
     /// Addresses of tabs a page has asked for that haven't been attached yet.
@@ -321,7 +330,7 @@ priv fn open_page(url: str, timeout_ms: u64, private: bool) -> Page
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
     let Link { ws, ready } = dial(url)?
     let p = Page {
-        ws, ready, next_id: 0, timeout_ms, routes: [], tab: blank_tab(1, ""), others: [], sessions: [], last_number: 1,
+        ws, ready, next_id: 0, timeout_ms, routes: [], tab: blank_tab(1, ""), others: [], sessions: [], visited: [], last_number: 1,
         following: false, opening: [], dialogs: [], accept_dialogs: false, notes: [], lost_tab: 0,
     }
     let ready: Result<(), Error> = try {
@@ -339,7 +348,7 @@ priv fn open_page(url: str, timeout_ms: u64, private: bool) -> Page
 }
 
 priv fn Page.drop_connection(move p: Page) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } {
-    let Page { ws, ready, next_id: _, timeout_ms: _, routes: _, tab: _, others: _, sessions: _, last_number: _, following: _, opening: _, dialogs: _, accept_dialogs: _, notes: _, lost_tab: _ } = move p
+    let Page { ws, ready, next_id: _, timeout_ms: _, routes: _, tab: _, others: _, sessions: _, visited: _, last_number: _, following: _, opening: _, dialogs: _, accept_dialogs: _, notes: _, lost_tab: _ } = move p
     ws.abort()
     close_queue(mut ready)
 }
@@ -356,8 +365,7 @@ pub fn Page.close(move p: Page) needs { std.sys.Net, std.sys.Poll, std.sys.Clock
 /// Makes a browser context, which Chrome deletes when this connection ends for any reason.
 priv fn Page.make_context(mut p: Page) -> str
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
-    let id = p.send_to("", "Target.createBrowserContext", "{\"disposeOnDetach\":true}")?
-    result_str(p.wait(id, "Target.createBrowserContext")?, "browserContextId")?
+    result_str(p.browser_call("Target.createBrowserContext", "{\"disposeOnDetach\":true}")?, "browserContextId")?
 }
 
 priv fn Page.attach(mut p: Page)
@@ -576,7 +584,11 @@ priv fn Page.on_page_event(mut p: Page, method: str, session: str, msg: str)
     } else if method == "Page.navigatedWithinDocument" {
         if param(msg, "frameId", "") == p.tab.target { p.tab.moved = true }
     } else if method == "Page.frameNavigated" {
-        if param(msg, "frame", "id") == p.tab.target { p.tab.moved = true; p.tab.frames.clear() }
+        if param(msg, "frame", "id") == p.tab.target {
+            p.tab.moved = true
+            p.tab.frames.clear()
+            p.visit(param(msg, "frame", "securityOrigin"))
+        }
     } else if method == "Page.windowOpen" {
         if p.following { p.opening.push(param(msg, "url", "")) }
     } else if method == "Page.downloadWillBegin" {
@@ -613,6 +625,11 @@ priv fn Page.on_page_event(mut p: Page, method: str, session: str, msg: str)
 priv fn Page.on_request(mut p: Page, session: str, msg: str)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
     let id = param(msg, "requestId", "")
+    if p.tab.blank {
+        // The body is `<link rel=icon href="data:,">`. Without it, Chrome asks the site for its icon.
+        let _ = p.send_to(session, "Fetch.fulfillRequest", "{\"requestId\":\"$id\",\"responseCode\":200,\"responseHeaders\":[{\"name\":\"content-type\",\"value\":\"text/html\"}],\"body\":\"PGxpbmsgcmVsPWljb24gaHJlZj0iZGF0YTosIj4=\"}")?
+        return
+    }
     let url = param(msg, "request", "url")
     let answer = ""
     let found = false
@@ -660,6 +677,13 @@ priv fn Page.wait(mut p: Page, id: u64, method: str) -> str
 pub fn Page.call(mut p: Page, method: str, params: str) -> str
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
     let id = p.send(method, params)?
+    p.wait(id, method)?
+}
+
+/// Sends one protocol command to the browser itself, not to a tab.
+pub fn Page.browser_call(mut p: Page, method: str, params: str) -> str
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    let id = p.send_to("", method, params)?
     p.wait(id, method)?
 }
 
@@ -790,8 +814,7 @@ pub fn Page.news(mut p: Page) -> Vec<str>
 pub fn Page.follow_tabs(mut p: Page)
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
     p.following = true
-    let id = p.send_to("", "Target.setDiscoverTargets", "{\"discover\":true}")?
-    let _ = p.wait(id, "Target.setDiscoverTargets")?
+    let _ = p.browser_call("Target.setDiscoverTargets", "{\"discover\":true}")?
 }
 
 priv fn Page.tab_numbers(p: Page) -> Vec<u64> {
@@ -810,8 +833,7 @@ priv fn Page.session_label(p: Page, context: str) -> str {
 /// The open tabs, one line each: number, session if there are several, title and address.
 pub fn Page.list_tabs(mut p: Page) -> str
     needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
-    let id = p.send_to("", "Target.getTargets", "{}")?
-    let reply = p.wait(id, "Target.getTargets")?
+    let reply = p.browser_call("Target.getTargets", "{}")?
     let out = ""
     for n in p.tab_numbers() {
         let target = p.tab.target.clone()
@@ -908,6 +930,54 @@ priv fn Page.new_tab_in(mut p: Page, context: str)
     let old = std.mem.replace(mut p.tab, move tab)
     if !old.closed { p.others.push(old) }
     p.attach()?
+}
+
+/// Remembers that the session in use has opened a site.
+priv fn Page.visit(mut p: Page, origin: str) {
+    if !origin.starts_with("http") { return }
+    for v in p.visited { if v.context == p.tab.context && v.origin == origin { return } }
+    p.visited.push(Visit { context: p.tab.context.clone(), origin: origin.clone() })
+}
+
+/// Runs `scripts[i]` on an empty page of the site `origins[i]`, in the session in use, and returns the
+/// results. This reaches what a site has stored without running any of its code or contacting it.
+pub fn Page.on_blank_pages(mut p: Page, origins: Vec<str>, scripts: Vec<str>) -> Vec<str>
+    needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { Error } {
+    if origins.is_empty() { return [] }
+    let number = p.tab.number
+    let tab = blank_tab(0, "")
+    tab.context = p.tab.context.clone()
+    tab.blank = true
+    // The tab in use waits with the others, so its events are still handled.
+    p.others.push(std.mem.replace(mut p.tab, move tab))
+    let done: Result<Vec<str>, Error> = try {
+        p.attach()?
+        let _ = p.call("Network.setBypassServiceWorker", "{\"bypass\":true}")?
+        let _ = p.call("Fetch.enable", "{}")?
+        let out: Vec<str> = []
+        let i: u64 = 0
+        while i < origins.len() {
+            p.navigate("${origins[i]}/")?
+            out.push(p.evaluate(scripts[i])?)
+            i += 1
+        }
+        Result.Ok(out)
+    } catch { e => Result.Err(e) }
+    let target = p.tab.target.clone()
+    let back = p.find_tab(number) catch { _ => p.others.len() }
+    if back < p.others.len() {
+        std.mem.swap(mut p.tab, mut p.others[back])
+        p.others.retain { t => !t.blank }
+    } else {
+        // It closed in the meantime.
+        p.lost_tab = number
+        p.tab.closed = true
+    }
+    if target.len() > 0 {
+        let _ = p.browser_call("Target.closeTarget", "{\"targetId\":${quote(target)}}")?
+    }
+    if !p.tab.closed { let _ = p.call("Page.bringToFront", "{}")? }
+    match move done { .Ok(v) => v, .Err(e) => fail e }
 }
 
 /// Runs a JavaScript expression, awaits it if it is a promise, and returns its value as JSON.
