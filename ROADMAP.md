@@ -16,8 +16,7 @@ Done so far: pages keep running between commands, agents can use several tabs, s
 
 - Ready-made downloads for macOS and Linux, so you don't need Blood or Clang.
 - An npm package for the Node.js client.
-- Find Chrome without setting `REDCELL_CHROME`.
-- Tested on more systems: Docker and Linux arm64 first, then Windows.
+- Tested on more systems: Docker first, then Windows.
 
 ## Later: closer to Playwright
 

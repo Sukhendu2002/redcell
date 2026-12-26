@@ -1,6 +1,9 @@
 /// A small Model Context Protocol server over stdio.
 namespace redcell
 
+/// Also in `package.blood` and `node/package.json`.
+pub const VERSION: str = "0.0.1"
+
 priv const GUIDE: str = "Open a page, then act on it with the refs its snapshot prints, such as e3, or f1e3 in an iframe. A target can also be a CSS selector, role:button:Save, label:Email, placeholder:Search or text:Total, and must match one element outside iframes. Actions wait until the element is ready, and report any new page, dialog or tab. A page's new tab doesn't take over: use tabs to switch to it. They don't return a snapshot, so take one when you need to see the page again. Refs stop working when the page changes."
 
 priv const TOOLS: str = r##"{"tools":[
@@ -203,7 +206,7 @@ priv fn mcp_answer(mut p: Page, logins: str, line: str) -> str
         let head = "{\"jsonrpc\":\"2.0\",\"id\":$id,"
         if method == "initialize" {
             let v = c.field("params")?.str_or("protocolVersion", "2025-06-18")?
-            return "$head\"result\":{\"protocolVersion\":${quote(v)},\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"redcell\",\"version\":\"0.0.1\"},\"instructions\":${quote(GUIDE)}}}"
+            return "$head\"result\":{\"protocolVersion\":${quote(v)},\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"redcell\",\"version\":${quote(VERSION)}},\"instructions\":${quote(GUIDE)}}}"
         }
         if method == "tools/list" { 
             let all = if logins.is_empty() { TOOLS } else { TOOLS.replace("\n]}", "$LOGIN_TOOL]}") }

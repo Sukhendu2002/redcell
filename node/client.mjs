@@ -1,7 +1,9 @@
 // Drives the `redcell` program from Node.js, over its MCP server on stdio.
 import { spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
-export function connect(bin) {
+import { program } from './program.mjs';
+// `bin` is only needed for a copy of Red Cell you built yourself.
+export function connect(bin = program()) {
   const p = spawn(bin, ['mcp'], { stdio: ['pipe', 'pipe', 'inherit'] }), waiting = new Map(); let id = 0;
   createInterface({ input: p.stdout }).on('line', l => { const m = JSON.parse(l); waiting.get(m.id)?.(m); waiting.delete(m.id); });
   const call = (name, args = {}) => new Promise((ok, no) => {

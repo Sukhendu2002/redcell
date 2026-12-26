@@ -1,8 +1,22 @@
-/// `redcell bench N | features SITE OTHER | tabs N ROUNDS | soak N | crash | mcp | serve`, with
-/// `REDCELL_CHROME` naming the browser. `REDCELL_NO_SANDBOX=1` turns Chrome's sandbox off.
-/// `REDCELL_BROWSER` makes `mcp` use the browser whose address `serve` printed, and
-/// `REDCELL_LOGINS` names the folder it may keep logins in.
+/// Reads the command and starts the browser it needs.
 namespace redcell
+
+priv const USAGE: str = """
+Red Cell drives Chrome for AI agents.
+
+redcell mcp      Serve one agent over standard input and output (MCP)
+redcell serve    Start a browser that several agents can share, and print its address
+redcell version
+
+Checks used to work on Red Cell itself:
+redcell bench N | features SITE OTHER | tabs N ROUNDS | soak N | crash
+
+Settings, as environment variables:
+REDCELL_CHROME        Path of the browser, if it isn't found by itself
+REDCELL_LOGINS        Folder where agents may save logins
+REDCELL_BROWSER       Address from `redcell serve`, to use that browser
+REDCELL_NO_SANDBOX    1 turns Chrome's sandbox off
+"""
 
 pub fn main() -> u8
     needs { std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio }
@@ -34,6 +48,29 @@ priv fn skip_core_dumps() needs { Limits } {
     let _ = (try Limits.setrlimit(4, Limit { now: 0, most: 0 })).ok()
 }
 
+/// The browser named by `REDCELL_CHROME`, or else the first one found in the usual places.
+priv fn find_browser() -> str needs { std.sys.Env, std.sys.Fs } fails { Error } {
+    let chosen = std.sys.Env.var("REDCELL_CHROME") ?? ""
+    if chosen.len() > 0 { return chosen }
+    if std.os.macos() {
+        for name in ["Google Chrome", "Chromium", "Microsoft Edge", "Brave Browser"] {
+            for home in ["", std.sys.Env.var("HOME") ?? ""] {
+                let path = "$home/Applications/$name.app/Contents/MacOS/$name"
+                if std.sys.Fs.exists(path) ?? false { return path }
+            }
+        }
+    } else {
+        let folders = (std.sys.Env.var("PATH") ?? "/usr/local/bin:/usr/bin:/bin").split(":")
+        for name in ["google-chrome", "google-chrome-stable", "chromium", "chromium-browser", "microsoft-edge", "brave-browser"] {
+            for folder in folders {
+                let path = "$folder/$name"
+                if std.sys.Fs.exists(path) ?? false { return path }
+            }
+        }
+    }
+    fail Error.Launch { why: "no Chrome found. Install Google Chrome, or set REDCELL_CHROME to the path of a browser based on Chromium" }
+}
+
 priv fn num(a: Vec<str>, i: u64, fallback: u64) -> u64 {
     if i < a.len() { std.num.parse_u64(a[i]) ?? fallback } else { fallback }
 }
@@ -51,12 +88,17 @@ priv fn run_agent(url: str, logins: str) -> str
 priv fn run(a: Vec<str>) -> str
     needs { std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio, std.tasks.Tasks }
     fails { Error } {
-    let exe = std.sys.Env.var("REDCELL_CHROME") ?? "/usr/bin/google-chrome"
     let sandbox = (std.sys.Env.var("REDCELL_NO_SANDBOX") ?? "") != "1"
-    let verb = if a.len() > 0 { a[0].clone() } else { "bench" }
+    let verb = if a.len() > 0 { a[0].clone() } else { "help" }
+    if verb == "help" || verb == "--help" || verb == "-h" { return USAGE }
+    if verb == "version" || verb == "--version" { return "$VERSION\n" }
+    let known = false
+    for v in ["mcp", "serve", "bench", "features", "tabs", "soak", "crash"] { if verb == v { known = true } }
+    if !known { fail Error.Usage { why: "there is no command called $verb. Run `redcell help` to see them" } }
     let logins = std.sys.Env.var("REDCELL_LOGINS") ?? ""
     let shared = std.sys.Env.var("REDCELL_BROWSER") ?? ""
     if verb == "mcp" && shared.len() > 0 { return run_agent(shared, logins)? }
+    let exe = find_browser()?
     let b = Browser.launch(LaunchOptions { executable: exe, profile_dir: "/tmp/redcell-${std.sys.Clock.now()}", sandbox })?
     defer b.close()
     if verb == "mcp" { return run_agent(b.endpoint(), logins)? }

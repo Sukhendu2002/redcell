@@ -4,6 +4,7 @@ on:
   push:
     branches: [main]
   pull_request:
+  workflow_call:
 
 permissions:
   contents: read
@@ -13,9 +14,16 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        include:
+          - { os: macos-latest, name: darwin-arm64 }
+          # Linux programs are static, so they run on any distribution.
+          - { os: ubuntu-latest, name: linux-x64, target: x86_64-unknown-linux-musl }
+          - { os: ubuntu-24.04-arm, name: linux-arm64, target: aarch64-unknown-linux-musl }
+    name: test (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
+    env:
+      REDCELL_TARGET: ${{ matrix.target }}
     steps:
       - uses: actions/checkout@v7
       - name: Install Blood
@@ -23,7 +31,24 @@ jobs:
           curl -fsSL -o "$RUNNER_TEMP/install.sh" https://github.com/anomalyco/blood/raw/v0.0.22/tools/install/install.sh
           sh "$RUNNER_TEMP/install.sh" --version 0.0.22
           echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+      - name: Install musl
+        if: runner.os == 'Linux'
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq musl-dev
+      # Google doesn't make Chrome for Linux on ARM.
+      - name: Install Chromium
+        if: matrix.name == 'linux-arm64'
+        run: |
+          npx --yes playwright@1.66.1 install --with-deps --no-shell chromium
+          sudo ln -s "$(echo "$HOME"/.cache/ms-playwright/chromium-*/chrome-linux*/chrome)" /usr/local/bin/chromium
+          # Ubuntu only lets browsers it knows use their sandbox.
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
       - name: Check that helper.blood is up to date
         run: python3 scripts/build-helper.py && git diff --exit-code src/helper.blood
       - name: Test
         run: ./scripts/test.sh
+      - run: mv redcell redcell-${{ matrix.name }}
+      - uses: actions/upload-artifact@v7
+        with:
+          name: redcell-${{ matrix.name }}
+          path: redcell-${{ matrix.name }}
+          if-no-files-found: error

@@ -1,0 +1,17 @@
+{
+  "name": "redcell",
+  "version": "0.0.1",
+  "description": "Browser automation for AI agents: a small, fast MCP server that drives Chrome",
+  "keywords": ["mcp", "browser", "automation", "agent", "chrome", "playwright"],
+  "homepage": "https://github.com/Sukhendu2002/redcell#readme",
+  "bugs": "https://github.com/Sukhendu2002/redcell/issues",
+  "repository": { "type": "git", "url": "git+https://github.com/Sukhendu2002/redcell.git", "directory": "node" },
+  "license": "MIT",
+  "type": "module",
+  "bin": { "redcell": "cli.mjs" },
+  "exports": "./client.mjs",
+  "files": ["cli.mjs", "client.mjs", "program.mjs", "bin", "THIRD-PARTY-NOTICES.md"],
+  "os": ["darwin", "linux"],
+  "cpu": ["arm64", "x64"],
+  "engines": { "node": ">=18" }
+}

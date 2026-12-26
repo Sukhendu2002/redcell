@@ -16,7 +16,7 @@ New to Blood? Run `blood guide` and `blood guide language`. `blood guide traps` 
 
 It builds Red Cell and runs every check in about a minute, using a separate Chrome with its own temporary profile. Ports 8123 and 8124 must be free. If Chrome isn't in the usual place, set `REDCELL_CHROME`.
 
-While you work, these are quicker (the first needs `REDCELL_CHROME` set):
+While you work, these are quicker (on macOS, the first needs `REDCELL_CHROME` set):
 
 ```sh
 blood test       # browser tests in tests/cdp_tests.blood
@@ -44,8 +44,16 @@ If you change speed, tabs or connections, run these before and after:
 | Commands | `src/main.blood` |
 | Feature and speed checks | `src/lab/` |
 | The Node.js client | `node/client.mjs` |
+| The npm package and downloads | `node/`, `scripts/package.sh`, tested in `tests/package.mjs` |
 
 Never edit `src/helper.blood` by hand. It is generated from `src/helper.js`, and both files should be in your commit.
+
+## Release
+
+1. Set the new version in `package.blood`, `node/package.json` and `VERSION` in `src/mcp.blood`, and push that to `main`.
+2. Push a tag with the same version, such as `v0.1.0`. GitHub tests and builds every program, and makes a draft release.
+3. Check the draft and publish it.
+4. Download `redcell-VERSION-npm.tgz` from the release and run `npm publish` on it.
 
 ## Pull requests
 

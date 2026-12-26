@@ -1,0 +1,32 @@
+# Pushing a tag such as v0.1.0 tests and builds everything, then makes a draft release to check and publish by hand.
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    uses: ./.github/workflows/test.yml
+  release:
+    needs: test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+      - name: Check that the tag is the version
+        run: test "$GITHUB_REF_NAME" = "v$(node -p 'require("./node/package.json").version')"
+      - uses: actions/download-artifact@v8
+        with:
+          path: programs
+          pattern: redcell-*
+          merge-multiple: true
+      - run: ./scripts/package.sh programs
+      - name: Make a draft release
+        run: gh release create "$GITHUB_REF_NAME" dist/* --draft --generate-notes --verify-tag
+        env:
+          GH_TOKEN: ${{ github.token }}

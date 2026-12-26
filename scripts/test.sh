@@ -1,5 +1,6 @@
 #!/bin/sh
 # Builds Red Cell and runs every check. Exits non-zero if anything fails.
+# REDCELL_TARGET builds for another target, such as x86_64-unknown-linux-musl.
 set -eu
 cd "$(dirname "$0")/.."
 
@@ -35,7 +36,7 @@ serve() {
 blood pkg fetch
 blood check
 blood test
-blood build redcell.main -o ./redcell
+blood build redcell.main ${REDCELL_TARGET:+--target "$REDCELL_TARGET"} -o ./redcell
 
 serve 8123 127.0.0.1
 serve 8124 localhost
@@ -47,6 +48,7 @@ node tests/login.mjs
 node tests/exit.mjs
 node tests/node.mjs
 node tests/react.mjs
+node tests/package.mjs
 ./redcell bench 1 >/dev/null
 echo "PASS speed cases"
 ./redcell tabs 25 1 >"$out"

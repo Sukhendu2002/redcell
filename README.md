@@ -25,7 +25,7 @@ Red Cell drives Chrome over the DevTools Protocol. It has a built-in MCP server,
 
 You need:
 
-- macOS on Apple Silicon, or Linux on x86-64
+- macOS 15 or newer on Apple Silicon, or Linux on x86-64 or ARM
 - [Blood](https://github.com/anomalyco/blood). `package.blood` pins version 0.0.22, which Blood downloads if you don't have it
 - Clang 16 or newer (on macOS, run `xcode-select --install`)
 - Google Chrome or Chromium
@@ -37,14 +37,7 @@ blood pkg fetch
 blood build redcell.main -o ./redcell
 ```
 
-Then tell Red Cell where Chrome is:
-
-```sh
-# macOS
-export REDCELL_CHROME="/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
-# Linux
-export REDCELL_CHROME=/usr/bin/google-chrome
-```
+Red Cell looks for Chrome, Chromium, Edge and Brave in the usual places. To use another one, set `REDCELL_CHROME` to its path. `redcell help` lists every command and setting.
 
 ### Docker and root
 
@@ -61,8 +54,7 @@ Chrome won't start with its sandbox on when it runs as root, which is common in 
   "mcpServers": {
     "redcell": {
       "command": "/path/to/redcell",
-      "args": ["mcp"],
-      "env": { "REDCELL_CHROME": "/path/to/chrome" }
+      "args": ["mcp"]
     }
   }
 }
@@ -140,16 +132,16 @@ await page.close();
 - There are no uploads or tracing yet.
 - Pages can detect the helper script (`window.__rc`).
 - On macOS, Chrome takes about 300 ms to report a crashed tab.
-- Windows, Intel Macs and Linux arm64 are untested.
+- Windows and Intel Macs are untested.
 
 ## Project layout
 
 ```text
 src/            The program
 src/lab/        Speed, stress and feature checks
-node/           Node.js client
+node/           Node.js client and the npm package
 tests/          Blood and Node.js tests, and the pages they open
-scripts/        Test and code generation scripts
+scripts/        Test, code generation and packaging scripts
 docs/           How it works
 ```
 
@@ -161,4 +153,4 @@ Bug reports, fixes and ideas are welcome. Start with [CONTRIBUTING.md](CONTRIBUT
 
 ## Licence
 
-[MIT](LICENSE). The tests include a copy of React, also MIT: see [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md).
+[MIT](LICENSE). [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md) covers the code from other projects.
