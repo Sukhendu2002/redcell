@@ -44,8 +44,10 @@ priv extern service Limits {
 /// Turns core dumps off for Chrome, which inherits this. Ubuntu copies a crashed page's memory to
 /// systemd before it lets the page end, and Chrome only hears of the crash after that, minutes later.
 priv fn skip_core_dumps() needs { Limits } {
+    // Linux still starts systemd's program at 0, and only skips it at exactly 1.
+    let most: u64 = if std.os.linux() { 1 } else { 0 }
     // 4 is RLIMIT_CORE on both Linux and macOS.
-    let _ = (try Limits.setrlimit(4, Limit { now: 0, most: 0 })).ok()
+    let _ = (try Limits.setrlimit(4, Limit { now: most, most })).ok()
 }
 
 /// The browser named by `REDCELL_CHROME`, or else the first one found in the usual places.
