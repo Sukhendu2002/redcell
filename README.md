@@ -70,7 +70,7 @@ Chrome won't start with its sandbox on when it runs as root, which is common in 
 
 | Tool | What it does |
 |---|---|
-| `open` | Opens a URL and returns a snapshot. `new_tab` keeps the current page open |
+| `open` | Opens a URL and returns a snapshot. `new_tab` keeps the current page open. `session` keeps its cookies and logins apart from other sessions |
 | `back` | Goes back one page and returns a snapshot |
 | `snapshot` | Returns the page as short text. A long page comes in parts, and `part` picks one. `find` returns only the lines near some text |
 | `click` | Clicks an element |
@@ -84,6 +84,18 @@ Chrome won't start with its sandbox on when it runs as root, which is common in 
 | `evaluate` | Runs JavaScript and returns JSON |
 
 Each action also tells the agent what changed: the new page's title and address, a dialog that was answered, or a tab that opened or closed. Dialogs are cancelled unless the agent sets `accept` on a `click` or `press`. It doesn't send a new snapshot unless asked, which saves tokens.
+
+### Several agents, one browser
+
+Each `redcell mcp` starts its own Chrome. To save memory, agents can share one instead. Start it first, and leave it running:
+
+```sh
+redcell serve
+```
+
+It prints an address. Set `REDCELL_BROWSER` to that address in each agent's `env`. Agents work at the same time, and each has its own tabs, cookies and logins, which are gone when it disconnects.
+
+The address gives full control of that browser, so only share it with agents you trust.
 
 ### From Node.js
 
@@ -114,7 +126,7 @@ await page.close();
 - An element inside an iframe that is scaled or rotated with CSS can't be clicked.
 - Some sites block automated browsers or ask for proof that you're human. Red Cell doesn't try to get around that.
 - Downloads are blocked, and the agent is told when a page tries one.
-- There are no contexts, cookies, uploads or tracing yet.
+- Logins can't be saved for later yet, and there are no uploads or tracing.
 - Pages can detect the helper script (`window.__rc`).
 - On macOS, Chrome takes about 300 ms to report a crashed tab.
 - Windows, Intel Macs and Linux arm64 are untested.

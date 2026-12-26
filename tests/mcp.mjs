@@ -213,6 +213,38 @@ await works('tabs', { tab: 1, close: true });
 assert.equal((await tabList()).length, 1);
 assert.match(await works('open', { url: home + 'large' }), /^# Large/);
 
+// Sessions keep logins apart. A page's pop-up shares its session, and so does an agent's new tab.
+const who = 'document.cookie + "/" + localStorage.who';
+const signIn = name => works('evaluate', { expression: `document.cookie = 'who=${name}'; localStorage.who = '${name}'; 1` });
+await works('open', { url: home + 'large' });
+await signIn('ann');
+await works('open', { url: home + 'large', session: 'bob', new_tab: true });
+assert.equal((await tabList()).length, 2, 'a new session opens one tab');
+assert.equal(await works('evaluate', { expression: who }), '"/undefined"');
+await signIn('bob');
+await works('evaluate', { expression: "window.open('/large'); 1" });
+await works('snapshot');
+const bobs = (await tabList()).filter(line => /^\d+ \[bob\] "/.test(line));
+assert.equal(bobs.length, 2);
+await works('tabs', { tab: +/^\d+/.exec(bobs[1])[0] });
+assert.match(await works('evaluate', { expression: who }), /who=bob\/bob/);
+await works('open', { url: home + 'large', new_tab: true });
+assert.match(await works('evaluate', { expression: who }), /who=bob\/bob/);
+await works('open', { url: home + 'large', session: 'main' });
+assert.match(await works('evaluate', { expression: who }), /who=ann\/ann/);
+assert.equal((await tabList()).filter(line => /^\d+ \[main\] /.test(line)).length, 1, 'the tab main had is used again');
+// The login outlives the session's tabs.
+for (const line of (await tabList()).filter(line => line.includes('[bob]'))) await works('tabs', { tab: +/^\d+/.exec(line)[0], close: true });
+await works('open', { url: home + 'large', session: 'bob' });
+assert.match(await works('evaluate', { expression: who }), /who=bob\/bob/);
+// When a tab closes by itself, the agent hears whose login it has now.
+await works('evaluate', { expression: "window.open('/large'); 1" });
+await works('snapshot');
+await works('tabs', { tab: +/^\d+/.exec((await tabList()).at(-1))[0] });
+await works('evaluate', { expression: 'setTimeout(() => window.close(), 50); 1' });
+await new Promise(done => setTimeout(done, 400));
+assert.match(await works('snapshot'), /closed\. Now on tab \d+ \[bob\]: /);
+
 // A crashed page can be left behind for a new tab, which works in full.
 // Chrome calls this page load aborted, and reports the crash a little later.
 await refuses('open', { url: 'chrome://crash' }, /ERR_ABORTED|crashed/);

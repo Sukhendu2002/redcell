@@ -4,7 +4,7 @@ namespace redcell
 priv const GUIDE: str = "Open a page, then act on it with the refs its snapshot prints, such as e3, or f1e3 in an iframe. A target can also be a CSS selector, role:button:Save, label:Email, placeholder:Search or text:Total, and must match one element outside iframes. Actions wait until the element is ready, and report any new page, dialog or tab. A page's new tab doesn't take over: use tabs to switch to it. They don't return a snapshot, so take one when you need to see the page again. Refs stop working when the page changes."
 
 priv const TOOLS: str = r##"{"tools":[
-{"name":"open","description":"Open a URL. Returns a snapshot.","inputSchema":{"type":"object","properties":{"url":{"type":"string"},"new_tab":{"type":"boolean"}},"required":["url"]}},
+{"name":"open","description":"Open a URL. Returns a snapshot.","inputSchema":{"type":"object","properties":{"url":{"type":"string"},"new_tab":{"type":"boolean"},"session":{"type":"string","description":"A name for separate cookies and logins, in their own tab. The first tab is in main."}},"required":["url"]}},
 {"name":"back","description":"Go back one page. Returns a snapshot.","inputSchema":{"type":"object","properties":{}}},
 {"name":"snapshot","description":"Text view of the page. Controls carry refs such as e3, or f1e3 in an iframe. A long page comes in parts.","inputSchema":{"type":"object","properties":{"find":{"type":"string","description":"Return only the lines near this text."},"part":{"type":"integer","description":"Which part of a long page. The first is 1."}}}},
 {"name":"click","description":"Click an element. Dialogs are cancelled unless accept is true.","inputSchema":{"type":"object","properties":{"target":{"type":"string","description":"A ref such as e3, a CSS selector, role:button:Save, label:Email, placeholder:Search or text:Total"},"accept":{"type":"boolean"}},"required":["target"]}},
@@ -99,6 +99,8 @@ priv fn mcp_tool(mut p: Page, name: str, args: std.json.Cursor) -> str
     if p.lost_tab > 0 && name != "open" && name != "snapshot" && name != "screenshot" && name != "tabs" {
         fail Error.Usage { why: "Tab ${p.lost_tab} closed before this, so this wasn't done." }
     }
+    let session = args.str_or("session", "") catch { _ => fail Error.Usage { why: "session must be text" } }
+    let opened = name == "open" && session.len() > 0 && p.use_session(session)?
     if p.tab.closed { p.new_tab()? }
     if name == "tabs" {
         let n = args.opt_u64("tab") catch { _ => fail Error.Usage { why: "tab must be a number" } }
@@ -109,7 +111,7 @@ priv fn mcp_tool(mut p: Page, name: str, args: std.json.Cursor) -> str
         }
         return text_item(p.list_tabs()?)
     }
-    if name == "open" && (args.bool_or("new_tab", false) ?? false) { p.new_tab()? }
+    if name == "open" && !opened && (args.bool_or("new_tab", false) ?? false) { p.new_tab()? }
     if name == "open" { p.navigate(arg(args, name, "url")?)?; return text_item(part_of(p.arrive()?, 1)?) }
     if name == "back" { p.go_back()?; return text_item(part_of(p.arrive()?, 1)?) }
     if name == "snapshot" {

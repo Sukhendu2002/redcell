@@ -26,6 +26,7 @@ MCP client or Node.js
 - **A click is checked twice.** The helper waits until the element is ready, then Chrome sends real mouse input. If something else moved under the pointer, the helper blocks the click before the page sees it, and Red Cell tries again.
 - **Actions report what they caused.** Chrome announces a new page before it answers the next command, so `Page.settle` sends one, waits for any page that is loading, and `Page.news` says what changed.
 - **All of an agent's tabs share one connection**, because a dialog in one tab can freeze the tab that opened it. `Page.on_event` sends each event to the tab it belongs to by swapping that tab in for a moment, so the handlers only ever deal with `p.tab`.
+- **A session is a Chrome browser context.** Chrome deletes it when the connection that made it ends, so an agent that is killed leaves nothing behind in a shared browser. `redcell mcp` always works in one, so it behaves the same in its own Chrome and in one from `redcell serve`.
 - **A tab that closes by itself** moves the agent to another one. If that happens between commands, the next action is refused, because it was meant for the old page.
 - **Cross-site iframes are separate targets** in Chrome, so each has its own session. New iframes are only paused while loading if the tab has network rules, because pausing slows every page load.
 - **Every iframe gets its own JavaScript context** named `redcell`, which holds the helper and the refs. Chrome returns the same context each time it's asked, until the iframe loads a new page.
