@@ -266,6 +266,7 @@ priv fn was_reset(kind: std.sys.IoKind) -> bool {
 pub fn Browser.launch(o: LaunchOptions) -> Browser
     needs { std.sys.Process, std.sys.Fs, std.sys.Clock } fails { Error } {
     let _ = (try std.sys.Fs.remove_tree(o.profile_dir)).ok()
+    errdefer { let _ = (try std.sys.Fs.remove_tree(o.profile_dir)).ok() }
     std.sys.Fs.make_dir_all("${o.profile_dir}/Default") catch { e => fail Error.Launch { why: "$e" } }
     // 3 blocks every download. Chrome still creates a partial file first, so that is kept out of the user's folder.
     let prefs = "{\"download_restrictions\":3,\"download\":{\"default_directory\":${quote("${o.profile_dir}/downloads")}}}"

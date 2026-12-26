@@ -1,7 +1,7 @@
 // However Red Cell is stopped, its Chrome and temporary profile must go too.
 import assert from 'node:assert/strict';
-import { execFileSync, spawn } from 'node:child_process';
-import { existsSync, mkdtempSync, openSync, rmSync, writeFileSync } from 'node:fs';
+import { execFileSync, spawn, spawnSync } from 'node:child_process';
+import { existsSync, mkdtempSync, openSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 
@@ -39,6 +39,13 @@ await new Promise(done => setTimeout(done, 300));
 assert.match(await ask('{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"snapshot"}}'), /the browser has closed/);
 orphan.stdin.end();
 await new Promise(done => orphan.on('exit', done));
+// If Chrome can't start, no profile is left either.
+const profiles = () => readdirSync('/tmp').filter(name => /^redcell-\d+$/.test(name));
+const before = profiles();
+const failed = spawnSync('./redcell', ['mcp'], { env: { ...process.env, REDCELL_CHROME: '/no/chrome' }, encoding: 'utf8' });
+assert.match(failed.stderr, /could not start the browser: \/no\/chrome: No such file/);
+assert.deepEqual(profiles().filter(name => !before.includes(name)), []);
+
 // Agents can share one browser. None sees another's login, and an agent that is killed leaves no tabs.
 const host = spawn('./redcell', ['serve'], { stdio: ['ignore', 'pipe', 'inherit'] });
 const address = String(await new Promise(done => host.stdout.once('data', done))).trim();
