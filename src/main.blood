@@ -6,11 +6,30 @@ pub fn main() -> u8
     needs { std.sys.Process, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.Env, std.sys.Stdio }
     fails { std.sys.IoError } {
     let a = std.os.args()
+    provide { Limits } { skip_core_dumps() }
     provide { std.tasks.Tasks = std.tasks.PoolTasks } {
         let out = run(a) catch { e => { std.sys.Stdio.eprintln("redcell: $e"); return 1 } }
         std.sys.Stdio.write_out(out)?
     }
     0
+}
+
+/// The C `struct rlimit`.
+@repr(C)
+priv struct Limit {
+    now: u64
+    most: u64
+}
+
+priv extern service Limits {
+    fn setrlimit(which: i32, limit: Limit) -> i32 fails { std.os.Errno } = "setrlimit"
+}
+
+/// Turns core dumps off for Chrome, which inherits this. Ubuntu copies a crashed page's memory to
+/// systemd before it lets the page end, and Chrome only hears of the crash after that, minutes later.
+priv fn skip_core_dumps() needs { Limits } {
+    // 4 is RLIMIT_CORE on both Linux and macOS.
+    let _ = (try Limits.setrlimit(4, Limit { now: 0, most: 0 })).ok()
 }
 
 priv fn num(a: Vec<str>, i: u64, fallback: u64) -> u64 {

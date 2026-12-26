@@ -3,6 +3,7 @@ Package {
     version: "0.0.1"
     entry: "redcell.main"
     toolchain: "0.0.22"
+    ffi: Ffi { symbols: ["setrlimit"] }
     deps: [
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
     ]
